@@ -58,14 +58,6 @@ colormap, so you can put reflectivity next to velocity. Zoom and pan stay locked
 Pick a colormap from the **Colormap** menu or the right-click menu. To change the field, the min/max
 of the color scale, or the colormap for one panel, use **Open Param & Colors…** in the right-click menu.
 
-### The Carbone colormaps
-
-| name | what it is |
-|---|---|
-| **Carbone42** | GURT's default for reflectivity and velocity (it was called `gurt_ref` and `gurt_vel`, which were the same colors). Old names in saved layouts, recipes and scripts still work. |
-| **Carbone17** | The 17-color banded table of SOLO II / SOLO3 (`carbone17`), exactly as in their `color_tables.h`. Each of the 17 bands is one solid color. |
-| **Carbone17 (figure)** | The same 17 bands with the print colors of the El Reno photogrammetry / X-band figure, read off that figure's color bars. Duller than SOLO's table; the values are approximate. |
-
 ### Auxiliary tools, previews and the edit log
 
 **Edit > Quality control > Auxiliary tools** (modeled on the LROSE solo3 editor) applies one of these to a field, to the current sweep or all sweeps,
