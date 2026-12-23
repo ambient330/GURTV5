@@ -67,9 +67,7 @@ License 2.1, not GPL-compatible) was read into or copied into GURT.
 ## Dual-Doppler synthesis (edit/dualdop.py)
 
 Implemented from the standard two-radar geometry (the 2 x 2 solution for u and v from two radial velocities, and the
-between-beam-angle limit). The OPAWS package by David Dowell, which a user supplied for reference, has no open-source license
-text, so no code from it was copied or translated; only the general method, which is published, was used.
-
+between-beam-angle limit). The OPAWS package by David Dowell has no open-source license.
 ## OPAWS (not distributed)
 
 OPAWS (D. Dowell et al.; `oban`, `dualdop`) has no license, so GURT does not include it. `edit/opaws_backend.py` (full build only) is GURT code
