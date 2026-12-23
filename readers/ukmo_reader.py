@@ -37,9 +37,7 @@ from typing import Optional
 import numpy as np
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Transparent gzip / raw file opening
-# ──────────────────────────────────────────────────────────────────────────
 
 _GZIP_MAGIC = b"\x1f\x8b"
 
@@ -64,9 +62,7 @@ def _open_ukmo(path: str):
     return open(path, 'rb')
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Header layout tables
-# ──────────────────────────────────────────────────────────────────────────
 
 VOLUME_HEADER = {
     'identification': [
@@ -92,8 +88,8 @@ VOLUME_HEADER = {
         (72, 2, 2, 'hardware type'),
         (74, 2, 2, 'software type'),
         (76, 2, 2, 'number of channels'),
-        (80, 2, 2, 'channel 1 polarisation mode'),
-        (82, 2, 2, 'channel 2 polarisation mode'),
+        (80, 2, 2, 'channel 1 polarization mode'),
+        (82, 2, 2, 'channel 2 polarization mode'),
         (84, 2, 2, 'channel 1 radar constant'),
         (86, 2, 2, 'channel 2 radar constant'),
         (88, 2, 2, 'channel 1 wavelength'),
@@ -159,7 +155,7 @@ SCAN_HEADER_SCALE = {
 
 RAY_HEADER = [
     (0, 2, 2, 'ray index'),
-    (2, 2, 2, 'azimuth centre angle'),
+    (2, 2, 2, 'azimuth center angle'),
     (4, 2, 2, 'elevation angle'),
     (6, 2, 2, 'number of bytes of data'),
     (8, 2, 2, 'number of rays per degree'),
@@ -168,11 +164,10 @@ RAY_HEADER_BYTES = 10
 
 # Scaling factors for ray header angular fields (spec: hundredths of a degree)
 RAY_HEADER_SCALE = {
-    'azimuth centre angle': 0.01,
+    'azimuth center angle': 0.01,
     'elevation angle':      0.1,
 }
 
-# ---------------------------------------------------------------------------
 # Per the spec (Table 6b), data type 2213 is undocumented but observed in
 # files with the 'augzdr' designation. Based on the old reader + spec context:
 #
@@ -185,7 +180,6 @@ RAY_HEADER_SCALE = {
 #   bits 48-55: RHO  (1514: offset=-0.2,     gain=0.005)      ← 8-bit per spec
 #   bits 56-63: PHI  (1513: offset=-π,       gain=π/256)      ← 8-bit per spec
 #   Total: 64 bits = 8 bytes/bin  ✓  matches 'number of bytes per element'
-# ---------------------------------------------------------------------------
 p_bits = {
     2111: {'REF': [0,  12], 'CI':  [12, 16]},
     2122: {'REF': [0,  12], 'CI':  [12, 16], 'VEL': [16, 28], 'SQI': [28, 32]},
@@ -329,7 +323,7 @@ class UKMOPolarFile:
             # Azimuth and elevation are unsigned 16-bit per spec (range 0-36000
             # and 0-9000 hundredths of a degree).  Reading them as signed int16
             # causes wrap-around for azimuths > 327.67deg (raw > 32767).
-            _unsigned_ray_fields = {'azimuth centre angle', 'elevation angle'}
+            _unsigned_ray_fields = {'azimuth center angle', 'elevation angle'}
 
             self.ray_headers = {name: [] for _, _, _, name in RAY_HEADER}
             for i in range(nrays):
@@ -344,8 +338,8 @@ class UKMOPolarFile:
                 if field in self.ray_headers:
                     self.ray_headers[field] = [v * scale for v in self.ray_headers[field]]
 
-            self.ray_headers['azimuth centre angle'] = [
-                az % 360.0 for az in self.ray_headers['azimuth centre angle']
+            self.ray_headers['azimuth center angle'] = [
+                az % 360.0 for az in self.ray_headers['azimuth center angle']
             ]
 
             data_uint8 = (
@@ -383,9 +377,7 @@ class UKMOPolarFile:
         return np.ma.array(data, mask=bad_mask)
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Helpers
-# ──────────────────────────────────────────────────────────────────────────
 
 def _decode_ukmo_datetime(raw_values) -> datetime:
     """
@@ -432,9 +424,7 @@ def _radar_name_from_header(vol_hdr) -> str:
     return "UKMO"
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Format detection
-# ──────────────────────────────────────────────────────────────────────────
 
 def is_ukmo(path: str) -> bool:
     """
@@ -472,9 +462,7 @@ def is_ukmo(path: str) -> bool:
         return False
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Public entry point
-# ──────────────────────────────────────────────────────────────────────────
 
 def read_ukmo(path: str, RadarVolume=None, SweepData=None):
     """
@@ -500,8 +488,8 @@ def read_ukmo(path: str, RadarVolume=None, SweepData=None):
 
     nrays  = scan_hdr['number of rays in scan']
     ngates = scan_hdr['number of bins per ray']
-    bin_len        = float(vol_hdr['processed range bin length'])   # metres
-    range_to_first = float(scan_hdr['range to first bin'])          # metres
+    bin_len        = float(vol_hdr['processed range bin length'])   # meters
+    range_to_first = float(scan_hdr['range to first bin'])          # meters
 
     sw = SweepData()
     sw.radar_name  = vol.radar_name
@@ -513,7 +501,7 @@ def read_ukmo(path: str, RadarVolume=None, SweepData=None):
     sw.ranges      = (range_to_first
                        + np.arange(ngates, dtype="float64") * bin_len
                        ).astype("float32")
-    sw.azimuth     = np.asarray(ray_hdrs['azimuth centre angle'], dtype="float32")
+    sw.azimuth     = np.asarray(ray_hdrs['azimuth center angle'], dtype="float32")
     sw.elevation   = np.asarray(
         ray_hdrs.get('elevation angle', [sw.fixed_angle] * nrays), dtype="float32"
     )

@@ -20,7 +20,6 @@ if _HAVE_NUMBA:
         nan = np.nan
 
         for g in prange(n_gates):
-            # --- Rh, Rv: lags 0..N ---
             for lag in range(N + 1):
                 cnt = n_pulses - lag
                 if cnt <= 0:
@@ -43,7 +42,6 @@ if _HAVE_NUMBA:
                 Rh[g, lag] = complex(hsre / cnt, hsim / cnt)
                 Rv[g, lag] = complex(vsre / cnt, vsim / cnt)
 
-            # --- C: cross-correlation, lags -N..N ---
             for k in range(2 * N + 1):
                 lag = k - N
                 if lag < 0:
@@ -357,22 +355,14 @@ class AzimuthBinner:
         return n_el > n_az and n_el > el_var_threshold_deg
  
 
-# =============================================================================
 # Generic, format-agnostic moment computation
-# =============================================================================
 #
 # IQMoments takes an already-loaded I/Q file object -- from radarkitIQ.rkcfile,
 # vaisalaIQ.vaisalafile, or any other loader you register -- and produces
 # ray-binned pulse-pair moments, using the same call signature regardless of
 # which file format was loaded:
 #
-#     from radarkitIQ import rkcfile
-#     from calcIQ import IQMoments
-#     m = IQMoments(rkcfile('myfile.rkc'), azDeg=0.1, flipVel=True)
 #
-#     from vaisalaIQ import vaisalafile
-#     from calcIQ import IQMoments
-#     m = IQMoments(vaisalafile('myfile.iq.bz2'), azDeg=1.0)
 #
 # Support for a format is provided by a small "adapter" function that pulls a
 # canonical set of arrays/scalars out of the file object. Adapters for
@@ -564,9 +554,7 @@ def _average_range_km(range_km_full, gstep):
     return avg.reshape(-1)
 
 
-# =============================================================================
 # Optional clutter filtering (opt-in via IQMoments(clutterFilter=...))
-# =============================================================================
 #
 # Vectorized ports of the per-gate filters from iqtest_clutter.py, adapted to
 # operate on a whole ray's IQ matrix at once (shape (n_gates, n_pulses),
@@ -624,7 +612,6 @@ def _clutter_phase_alignment(X: np.ndarray) -> np.ndarray:
     return np.clip(cpa, 0.0, 1.0)
 
 
-# ---- adapter: radarkitIQ.rkcfile -------------------------------------------
 def _extract_from_rkcfile(rk, verbose=True):
     desc = rk.header['desc']
     config = rk.header['config']
@@ -699,7 +686,6 @@ def _extract_from_rkcfile(rk, verbose=True):
 register_iq_adapter('rkcfile', _extract_from_rkcfile)
 
 
-# ---- adapter: vaisalaIQ.vaisalafile ----------------------------------------
 def _extract_from_vaisalafile(vf, verbose=True):
     header = vf.header
     pulses = vf.pulses
@@ -1014,12 +1000,10 @@ class IQMoments:
         times = info['times']
 
 
-
         binner = AzimuthBinner(azimuth_beamwidth_deg=azDeg, beam_overlap_deg=azOverlapDeg)
         az_unique, pulse_boundaries, middle_pulses = binner.bin_azimuths(az)
 
         if fixTransitionRays:
-            # --- ENFORCE UNIFORM RADIALS (Legacy Behavior) ---
             pulse_counts = pulse_boundaries[:, 1] - pulse_boundaries[:, 0] + 1
             pulse_per_rad = int(np.median(pulse_counts))
 
@@ -1049,7 +1033,6 @@ class IQMoments:
                 print(f"[{cls_name}] Fixed transition rays applied: {n_rays} uniform radials formed "
                       f"({pulse_per_rad} pulses per radial).")
         else:
-            # --- STANDARD VARIABLE-LENGTH RAYS ---
             ray_iq_pairs = binner.extract_rays(Xh_full, Xv_full, pulse_boundaries)
             n_rays = len(ray_iq_pairs)
             
@@ -1139,7 +1122,6 @@ class IQMoments:
         )
         self.noiseCorrection = noiseCorrection
         self.attenCorrection = attenCorrection
-
 
 
         self.DBZ = moments['DBZ'].T.astype(np.float64)

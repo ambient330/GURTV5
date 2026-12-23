@@ -1,0 +1,7 @@
+{
+  "gurt_recipe": 1,
+  "steps": [
+    {"op": "qc", "rhohv_min": 0.7, "sqi_min": 0.3, "snr_min": 0, "despeckle": true}
+  ],
+  "output": {"format": "cfradial"}
+}

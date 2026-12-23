@@ -44,7 +44,7 @@ static double median_d(double *v, int n)                   /* sorts v */
     return (n & 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
-/* DREADER calc_annwidth: the smaller of the angular spacing (at the centre range) and the gate spacing */
+/* DREADER calc_annwidth: the smaller of the angular spacing (at the center range) and the gate spacing */
 GURT_API double gurt_annulus_width(const double *az_deg, int32_t nrays, const double *rng_km,
                                    int32_t ngates, double center_range_km)
 {
@@ -81,9 +81,8 @@ GURT_API double gurt_annulus_width(const double *az_deg, int32_t nrays, const do
     return have ? best : 0.0;
 }
 
-/* ============================================================================ axisymmetric */
 
-/* 2-parameter least squares  b ~ x0*a1 + x1*a2  by Gram-Schmidt QR (re-orthogonalised);
+/* 2-parameter least squares  b ~ x0*a1 + x1*a2  by Gram-Schmidt QR (re-orthogonalized);
  * returns cond(A) (inf when rank deficient) */
 static double lsq2(const double *a1, const double *a2, const double *b, int n, double *x0, double *x1)
 {
@@ -187,7 +186,6 @@ GURT_API int gurt_axisym(const double *vel, int32_t nrays, int32_t ngates,
     return rc_out;
 }
 
-/* ============================================================================ patch dynamics */
 
 static double aspect_ratio_correction(double beamwidth_deg, double range_km, double diam_km)
 {

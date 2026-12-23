@@ -1,0 +1,9 @@
+{
+  "gurt_recipe": 1,
+  "input":  {"glob": "*", "recursive": false},
+  "steps": [
+    {"op": "kdp", "field": "PHIDP", "rhohv": "RHOHV", "lam": 1.1, "out": "KDP",
+     "note": "Specific differential phase (deg/km) by the Wang and Chandrasekar (2009) adaptive spline. Wrapped PHIDP is fine. lam 0.1 keeps more small-scale detail and is noisier; unambiguous_deg 180 for alternate H/V transmission."}
+  ],
+  "output": {"format": "cfradial"}
+}

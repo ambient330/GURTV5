@@ -1,0 +1,9 @@
+{
+  "gurt_recipe": 1,
+  "input":  {"glob": "*", "recursive": false},
+  "steps": [
+    {"op": "vorticity", "field": "VM", "out": "VORT", "baseline_m": 50, "max_abs": 20,
+     "note": "Inferred vertical vorticity (1/s) from a dealiased velocity field. Run unfold or unwrap first."}
+  ],
+  "output": {"format": "cfradial"}
+}

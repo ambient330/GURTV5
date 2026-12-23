@@ -4,7 +4,7 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""DREADER cross-section tool (radial / angular) as a PPI overlay.
+"""GURT-view: DREADER cross-section tool (radial / angular) as a PPI overlay.
 
 Analysis > "Cross-section: radial..." / "Cross-section: angular..." then click
 the PPI (or use the right-click menu):
@@ -84,7 +84,6 @@ class XsectTool:
         self._win = None
         self._img = None
 
-    # ----- menu actions
     def begin_pick(self, kind):
         if self.app.volume is None:
             messagebox.showinfo("Cross-section", "Open a radar file first.")
@@ -98,12 +97,12 @@ class XsectTool:
     def _cancel_pick(self, *_):
         if self.picking:
             self.picking = None
-            self.app.cursor_var.set("Cursor: —")
+            self.app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
 
     def run_at(self, panel, x_km, y_km, kind=None):
         kind = kind or self.picking or "angular"
         self.picking = None
-        self.app.cursor_var.set("Cursor: —")
+        self.app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
         try:
             self._run(panel, float(x_km), float(y_km), kind)
         except Exception as e:
@@ -124,7 +123,6 @@ class XsectTool:
             return
         self._redraw_all()
 
-    # ----- settings
     def open_settings(self):
         win = tk.Toplevel(self.app)
         win.title("Cross-section settings")
@@ -146,11 +144,13 @@ class XsectTool:
                     self.settings[k] = float(v.get())
                 except ValueError:
                     pass
-            win.destroy()
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
         tk.Button(win, text="OK", command=ok, width=8).grid(row=len(rows), column=0,
                                                             columnspan=2, pady=8)
 
-    # ----- analysis
     def _run(self, panel, x_km, y_km, kind):
         app, st = self.app, self.settings
         si = max(0, min(len(app.volume.sweeps) - 1, app.sweep_index.get()))
@@ -196,7 +196,6 @@ class XsectTool:
                 cv.hide()
             ppi._vcanvas.update()
 
-    # ----- results window
     def _show_results(self):
         r = self.result
         xs = r["xs"]

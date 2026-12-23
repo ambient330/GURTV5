@@ -1,0 +1,9 @@
+{
+  "gurt_recipe": 1,
+  "input":  {"glob": "*", "recursive": false},
+  "steps": [
+    {"op": "scale", "field": "VE-edit", "scale": -1, "offset": 0, "out": "VE-edit-flip",
+     "note": "Flip the sign of the dealiased velocity. Drop 'out' to overwrite VE-edit in memory instead."}
+  ],
+  "output": {"format": "cfradial"}
+}

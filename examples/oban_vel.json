@@ -1,0 +1,9 @@
+{
+  "gurt_recipe": 1,
+  "input": {"glob": "*"},
+  "steps": [
+    {"op": "oban", "field": "VEL", "method": "barnes", "kappa_km2": 0.0097, "gamma": 0.3, "passes": 2,
+     "dx_m": 15, "center_km": [4.0, 1.5], "half_km": 1.5}
+  ],
+  "output": {"format": "cfradial"}
+}

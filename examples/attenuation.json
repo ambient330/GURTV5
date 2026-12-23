@@ -1,0 +1,11 @@
+{
+  "gurt_recipe": 1,
+  "input":  {"glob": "*", "recursive": false},
+  "steps": [
+    {"op": "kdp", "field": "PHIDP", "rhohv": "RHOHV", "out": "KDP_GURT"},
+    {"op": "attenuation", "field": "DBZ", "phidp": "PHIDP", "zdr": "ZDR", "rhohv": "RHOHV", "band": "X",
+     "pia_out": "PIA", "alpha_out": "ALPHA",
+     "note": "Self-consistent ZH and ZDR attenuation correction (Park et al. 2005) from PHIDP. Writes DBZ_AC and ZDR_AC. band X, C or S; the alpha search range, b and gamma can be overridden. Check ALPHA: values stuck at the ends of the range mean the coefficients do not fit this radar or storm."}
+  ],
+  "output": {"format": "cfradial"}
+}

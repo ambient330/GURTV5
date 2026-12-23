@@ -3,7 +3,7 @@
 # This program is free software; you can redistribute it and/or modify it under
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
-"""DREADER unfold (dealias_parm): Bargen-Brown style along-ray unfolding.
+"""GURT-edit: DREADER unfold (dealias_parm): Bargen-Brown style along-ray unfolding.
 
 For each good gate (ray by ray, range increasing, edited in place) the reference
 is the median of the good gates among the previous ``radius + 1`` gates on the
@@ -14,11 +14,23 @@ reference are left alone. With a reference sweep (``ref``) the reference is
 taken from the matching gates of that sweep instead (falls back to the same-ray
 rule when the reference has nothing there).
 
+Two optional extras (off by default; libgurt's gurt_unfold_ex runs them, numba/Python as fallback):
+``az_rays`` adds the same-range gates (gate-1..gate+1) of the previous ``az_rays`` rays to the reference, so a bad
+fold no longer rides down a whole ray and gates with no along-ray reference still get one. ``shear_aware`` then
+leaves a gate alone when it is continuous with EITHER the along-ray median OR the azimuthal median, so a real
+couplet edge (continuous in one direction) is not mistaken for an alias; only a gate inconsistent with both is
+unfolded, toward the combined median. ``protect`` is a boolean mask of gates that are never changed (they still
+serve as reference), e.g. the window around a tracked vortex (``protect_mask``).
+
 Arithmetic is float32 like the C original; libgurt (gurt_unfold) gives identical
 results and is used when built.
 """
 
+import os
+
 import numpy as np
+
+_FORCE_PY = bool(os.environ.get("GURT_FORCE_PY_UNFOLD"))
 
 try:
     from numba import njit
@@ -36,10 +48,13 @@ def _median_f(buf, n):
 
 
 @njit(cache=True)
-def _unfold_core(data, nyq, radius, thresh, have_ref, ref, ray_map, gate_map, region, use_region):
+def _unfold_core(data, nyq, radius, thresh, have_ref, ref, ray_map, gate_map, region, use_region,
+                 max_pos, max_neg, az_rays, shear, protect, use_protect):
     nrays, ngates = data.shape
     rng = ref.shape[1]
     good = np.empty(2 * radius + 4, dtype=np.float32)
+    azb = np.empty(3 * max(az_rays, 1) + 1, dtype=np.float32)
+    ub = np.empty(2 * radius + 4 + 3 * max(az_rays, 1) + 1, dtype=np.float32)
     f_thresh = np.float32(thresh)
     two = np.float32(2.0)
     changed = 0
@@ -49,7 +64,7 @@ def _unfold_core(data, nyq, radius, thresh, have_ref, ref, ray_map, gate_map, re
             continue
         for gate in range(ngates):
             orig = data[ray, gate]
-            if np.isnan(orig) or (use_region and not region[ray, gate]):
+            if np.isnan(orig) or (use_region and not region[ray, gate]) or (use_protect and protect[ray, gate]):
                 continue
             abort = False
             numgood = 0
@@ -104,17 +119,42 @@ def _unfold_core(data, nyq, radius, thresh, have_ref, ref, ray_map, gate_map, re
                         numgood += 1
                     count += 1
                     lg -= 1
-                if numgood > 0:
-                    locvalue = _median_f(good, numgood)
-                    abort = False
-                else:
-                    abort = True
+                ray_ok = numgood > 0
+                lv_ray = _median_f(good, numgood) if ray_ok else np.float32(0.0)
+                locvalue = lv_ray
+                abort = not ray_ok
+                if az_rays > 0:                              # same-range gates of the previous rays
+                    nz = 0
+                    for k in range(1, az_rays + 1):
+                        rr2 = ray - k
+                        if rr2 < 0:
+                            break
+                        for g2 in range(gate - 1, gate + 2):
+                            if g2 >= 0 and g2 < ngates:
+                                v2 = data[rr2, g2]
+                                if not np.isnan(v2):
+                                    azb[nz] = v2
+                                    nz += 1
+                    if nz > 0:
+                        lv_az = _median_f(azb, nz)
+                        if ray_ok:
+                            for q in range(numgood):
+                                ub[q] = good[q]
+                            for q in range(nz):
+                                ub[numgood + q] = azb[q]
+                            locvalue = _median_f(ub, numgood + nz)
+                            if shear and (np.abs(orig - lv_ray) <= f_thresh * nq or np.abs(orig - lv_az) <= f_thresh * nq):
+                                abort = True                 # continuous with a neighbor: leave it alone
+                        else:
+                            locvalue = lv_az
+                            abort = False
             newvalue = orig
             mindiff = np.abs(newvalue - locvalue)
             if (not abort) and mindiff > f_thresh * nq:
                 unf = 0
                 prev = 0
                 steps = 0
+                nfold = 0
                 while (not abort) and steps < 100000:
                     steps += 1
                     if unf == prev or prev == 0:
@@ -125,10 +165,15 @@ def _unfold_core(data, nyq, radius, thresh, have_ref, ref, ray_map, gate_map, re
                         else:
                             newvalue = newvalue - two * nq
                             unf = -1
-                        newdiff = np.abs(newvalue - locvalue)
-                        if newdiff < mindiff:
-                            data[ray, gate] = newvalue
-                            mindiff = newdiff
+                        nfold += 1
+                        cap = max_pos if unf == 1 else max_neg
+                        if cap > 0 and nfold > cap:
+                            abort = True            # more folds than the limit allows: keep what we have
+                        else:
+                            newdiff = np.abs(newvalue - locvalue)
+                            if newdiff < mindiff:
+                                data[ray, gate] = newvalue
+                                mindiff = newdiff
                     else:
                         abort = True
             if data[ray, gate] != orig:
@@ -160,14 +205,33 @@ def match_reference(az, ranges, ref_az, ref_ranges, az_tol=0.5):
     return ray_map, gate_map
 
 
+def protect_mask(sweep, centers_km, half_km):
+    """Boolean (nrays x ngates) mask: gates within *half_km* of any (x_km, y_km) center (x east, y north, the viewer's
+    PPI coordinates). Pass it as ``protect`` to unfold_field so a tracked vortex is left alone."""
+    az = np.radians(np.asarray(sweep.azimuth, float))
+    rk = np.asarray(sweep.ranges, float) / 1000.0
+    x = np.outer(np.sin(az), rk)
+    y = np.outer(np.cos(az), rk)
+    m = np.zeros(x.shape, bool)
+    for cx, cy in centers_km:
+        m |= (x - cx) ** 2 + (y - cy) ** 2 <= float(half_km) ** 2
+    return m
+
+
 def unfold_field(data, nyquist, radius=2, thresh=0.8, ref=None, ray_map=None, gate_map=None,
-                 region=None):
+                 region=None, max_pos_folds=0, max_neg_folds=0, az_rays=0, shear_aware=False, protect=None):
     """Unfold *data* (masked array, nrays x ngates). `nyquist`: scalar or per-ray.
     Optional reference sweep `ref` with `ray_map` / `gate_map` (see match_reference).
-    Returns (masked array, n_unfolded)."""
+    ``max_pos_folds`` / ``max_neg_folds`` (solo3 BB-max-pos-folds / BB-max-neg-folds; 0 = unlimited) limit how many
+    +2*Nyquist / -2*Nyquist steps a gate may take. ``az_rays`` / ``shear_aware`` / ``protect``: see the module
+    docstring (all off by default). Returns (masked array, n_unfolded)."""
     from edit.native import native
     nat = native()
-    if nat is not None and nat.has_unfold():
+    extra = bool(max_pos_folds or max_neg_folds or az_rays or shear_aware or protect is not None)
+    if nat is not None and not _FORCE_PY and (nat.has_unfold_ex() if extra else nat.has_unfold()):
+        if extra:
+            return nat.unfold(data, nyquist, radius, thresh, ref, ray_map, gate_map, region,
+                              max_pos_folds, max_neg_folds, az_rays, shear_aware, protect)
         return nat.unfold(data, nyquist, radius, thresh, ref, ray_map, gate_map, region)
     m = np.ma.getmaskarray(data)
     x = np.array(np.ma.getdata(data), dtype=np.float32, copy=True)
@@ -187,5 +251,8 @@ def unfold_field(data, nyquist, radius=2, thresh=0.8, ref=None, ray_map=None, ga
         gmap = np.zeros(1, np.int32)
     use_region = region is not None
     reg = np.asarray(region, bool) if use_region else np.zeros((1, 1), bool)
-    n = _unfold_core(x, nq, int(radius), float(thresh), have_ref, r, rmap, gmap, reg, use_region)
+    use_protect = protect is not None
+    prot = np.asarray(protect, bool) if use_protect else np.zeros((1, 1), bool)
+    n = _unfold_core(x, nq, int(radius), float(thresh), have_ref, r, rmap, gmap, reg, use_region,
+                      int(max_pos_folds), int(max_neg_folds), int(az_rays), bool(shear_aware), prot, use_protect)
     return np.ma.masked_invalid(x), int(n)

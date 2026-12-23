@@ -1,0 +1,30 @@
+{
+  "gurt_recipe": 1,
+  "input": {
+    "glob": "*",
+    "recursive": false
+  },
+  "steps": [
+    {
+      "op": "copy",
+      "field": "VE",
+      "out": "VE-edit",
+      "note": "1. Start from the cleaned velocity (here: copy of VE; put your despeckle / unfold steps before this)"
+    },
+    {
+      "op": "vortex_adjust",
+      "field": "VE-edit",
+      "track": "vortex_detections.csv",
+      "out": "VADJ",
+      "out_ground": "VG_ADJ",
+      "factor": "w21",
+      "beamwidth": 1.0,
+      "half_km": 1.5,
+      "note": "2. VADJ = aspect-corrected velocity, VG_ADJ = corrected + translation (per-gate Vgmax) around each tracked vortex. 'track' is the CSV saved from the Vortex results window."
+    }
+  ],
+  "output": {
+    "format": "dorade",
+    "compat": "standard"
+  }
+}

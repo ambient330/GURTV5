@@ -13,7 +13,7 @@ def check(name, ok, extra=""):
     print(("PASS " if ok else "FAIL ") + name, extra if not ok else "")
 
 def sweep(diam_m, vmax, sign=1):
-    """Rankine-like couplet centred 20 km north of the radar, 0.5 deg x 250 m grid."""
+    """Rankine-like couplet centered 20 km north of the radar, 0.5 deg x 250 m grid."""
     az = np.arange(0.0, 360.0, 0.5)
     rng = np.arange(2000.0, 40000.0, 250.0)
     X = np.outer(np.sin(np.radians(az)), rng)

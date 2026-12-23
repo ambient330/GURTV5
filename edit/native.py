@@ -4,7 +4,7 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""Optional libgurt (C) acceleration.
+"""GURT-edit: Optional libgurt (C) acceleration.
 
 `native()` returns the gurt_native module when the shared library is built and
 loadable, else None, so every caller keeps its pure-Python path as a fallback.

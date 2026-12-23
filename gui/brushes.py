@@ -5,8 +5,8 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""
-brushes.py — Brush + Boundary tools for GURT Vispy.
+"""GURT-edit
+brushes.py — Brush + Boundary tools for GURT-view.
 
 Holds the pure(-ish) logic for the PPI editor's five edit modes (Unfold,
 Deglitch, Gap Fill, Delete Gates, GateFilter Brush), plus the
@@ -45,7 +45,11 @@ import time
 
 import numpy as np
 from tkinter import messagebox
-from numba import njit
+try:
+    from numba import njit
+except ImportError:                      # libgurt does the work; plain Python as last resort
+    def njit(*a, **k):
+        return a[0] if a and callable(a[0]) else (lambda f: f)
 
 from edit.gatefilter import evaluate_conditions
 from edit.deglitch import _run_core as _deglitch_run_core, gap_fill as _deglitch_gap_fill
@@ -65,13 +69,11 @@ class BrushThrottle:
         return False
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Gate selection — circular brush
-# ══════════════════════════════════════════════════════════════════════════════
 
 def brush_gate_indices(sweep, x_km: float, y_km: float, radius_km: float):
     """Return (ray_indices, gate_indices) for gates of *sweep* under the
-    circular brush centred at (x_km, y_km) with radius radius_km.
+    circular brush centered at (x_km, y_km) with radius radius_km.
 
     For PPI sweeps the canvas is (E km, N km) — x = r*sin(az), y = r*cos(az).
     For RHI sweeps the canvas is (horiz km, alt km) — x = r*cos(el), y = r*sin(el).
@@ -84,7 +86,6 @@ def brush_gate_indices(sweep, x_km: float, y_km: float, radius_km: float):
 
     center_r = math.hypot(x_km, y_km)
 
-    # --- gate pre-filter: keep only gates within [center_r ± radius_km] ---
     gate_idx = np.flatnonzero(
         (ranges >= center_r - radius_km) &
         (ranges <= center_r + radius_km)
@@ -101,7 +102,7 @@ def brush_gate_indices(sweep, x_km: float, y_km: float, radius_km: float):
         if center_r <= radius_km:
             ray_idx = np.arange(el.size, dtype=np.intp)
         else:
-            # centre elevation from brush position
+            # center elevation from brush position
             center_el = math.degrees(math.atan2(y_km, x_km))
             ray_pad = 1.0
             if el.size > 1:
@@ -154,9 +155,7 @@ def brush_gate_indices(sweep, x_km: float, y_km: float, radius_km: float):
     return ray_idx[hits[0]], gate_idx[hits[1]]
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Gate selection — polygon boundary
-# ══════════════════════════════════════════════════════════════════════════════
 
 def _points_in_polygon(px: np.ndarray, py: np.ndarray, poly: np.ndarray) -> np.ndarray:
     """Vectorized even-odd (ray-casting) point-in-polygon test.
@@ -182,7 +181,7 @@ def _points_in_polygon(px: np.ndarray, py: np.ndarray, poly: np.ndarray) -> np.n
 
 def boundary_gate_indices(sweep, polygon_xy):
     """Return (ray_indices, gate_indices) for gates of *sweep* whose
-    centre point falls inside the closed polygon described by
+    center point falls inside the closed polygon described by
     *polygon_xy* (an iterable of (x_km, y_km) vertices; at least 3 are
     required — the polygon is closed automatically, no need to repeat
     the first vertex at the end).
@@ -236,9 +235,7 @@ def boundary_gate_indices(sweep, polygon_xy):
     return cand_ray[inside], range_idx[cand_sub[inside]]
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Shared preconditions + edit math
-# ══════════════════════════════════════════════════════════════════════════════
 
 def _resolve_panel_target(app, panel):
     """Shared precondition checks for both apply_brush and apply_boundary.
@@ -280,10 +277,10 @@ def _apply_custom_deglitch_gapfill(app, sw, fname, data, ai_arr, gi_arr, mode,
     """Boundary-only alternative to the built-in "deglitch_brush" /
     "gradient_brush" math: runs the standalone deglitch.py algorithm
     (deglitch._run_core, the numba port of qualitycontrol.c's
-    deglitch_parm) over the *whole* sweep -- it needs full neighbourhood
+    deglitch_parm) over the *whole* sweep -- it needs full neighborhood
     context to find each gate's local median -- and, for the Gap Fill
     mode, follows it with deglitch.gap_fill's multi-pass nearest-
-    neighbour filler. Only the gates selected by the boundary polygon
+    neighbor filler. Only the gates selected by the boundary polygon
     (ai_arr/gi_arr) are ever reported back as changed, matching the
     (changed_ai, changed_gi, changed_vals) contract every other branch
     of _compute_edit_values returns.
@@ -363,20 +360,20 @@ def _ordered_local_fill_core(data, bad_val, target_mask, use_median, max_passes)
                   Every gate where target_mask is True starts at bad_val.
     target_mask : 2D bool array, same shape -- True for gates this fill
                   is allowed to touch (everything else, valid or not, is
-                  only ever read as a potential neighbour, never written).
-    use_median  : True = median of the valid 3x3 neighbours, False = mean.
+                  only ever read as a potential neighbor, never written).
+    use_median  : True = median of the valid 3x3 neighbors, False = mean.
     max_passes  : safety cap on the number of full raster sweeps.
 
     Repeatedly scans every target gate in raster order; a gate is filled
     as soon as it has at least 2 valid immediate (3x3, self excluded)
-    neighbours -- "valid" meaning not bad_val *right now*, which includes
+    neighbors -- "valid" meaning not bad_val *right now*, which includes
     gates this same pass already filled. That immediate reuse is what
-    gives the nearest-to-valid-first behaviour: a gate touching the
+    gives the nearest-to-valid-first behavior: a gate touching the
     original valid data gets filled on pass 1, which can make its own
-    neighbours fillable later in pass 1 or on pass 2, and so on outward,
+    neighbors fillable later in pass 1 or on pass 2, and so on outward,
     layer by layer, same idea as deglitch.gap_fill's along-ray filler but
-    in the full 2D (ray, gate) neighbourhood the Gap Fill Brush itself
-    uses. Gates that never pick up 2 valid neighbours (fully isolated
+    in the full 2D (ray, gate) neighborhood the Gap Fill Brush itself
+    uses. Gates that never pick up 2 valid neighbors (fully isolated
     within their local window) are left at bad_val.
     """
     nrays, ngates = data.shape
@@ -415,7 +412,7 @@ def _ordered_local_fill_core(data, bad_val, target_mask, use_median, max_passes)
                             n += 1
 
                 if n < 2:
-                    continue  # not enough valid neighbours yet -- try a later pass
+                    continue  # not enough valid neighbors yet -- try a later pass
 
                 if use_median:
                     newv = np.median(vals[:n])
@@ -434,6 +431,16 @@ def _ordered_local_fill_core(data, bad_val, target_mask, use_median, max_passes)
     return data
 
 
+def _ordered_fill(data, bad_val, target_mask, use_median, max_passes):
+    """libgurt's gurt_ordered_fill when available, else the numba/Python core."""
+    from edit.native import native
+    nat = native()
+    if nat is not None and hasattr(nat, "has_ordered_fill") and nat.has_ordered_fill():
+        d = np.ascontiguousarray(data, dtype=np.float64)
+        return nat.ordered_fill(d, bad_val, target_mask, use_median, max_passes)
+    return _ordered_local_fill_core(data, bad_val, target_mask, use_median, max_passes)
+
+
 def _apply_custom_ordered_gapfill(app, sw, fname, data, ai_arr, gi_arr,
                                   warn: bool = True):
     """Gap Fill Brush's boundary-only custom algorithm: uses the
@@ -443,7 +450,7 @@ def _apply_custom_ordered_gapfill(app, sw, fname, data, ai_arr, gi_arr,
     one at a time with the Gap Fill Brush's own local-3x3-median math --
     never the deglitch algorithm's own Nyquist-fold correction. Gates are
     filled nearest-to-already-valid-data first (only counting valid data
-    *inside* the boundary as a neighbour -- valid gates just outside the
+    *inside* the boundary as a neighbor -- valid gates just outside the
     polygon are never used), and each fill immediately counts as valid
     data for whichever gate gets processed next, so a filled boundary
     "grows inward" from its edges until every gate in it is valid (or,
@@ -474,7 +481,7 @@ def _apply_custom_ordered_gapfill(app, sw, fname, data, ai_arr, gi_arr,
     # Detection only: run the deglitch algorithm on a scratch copy so we
     # can see which gates it would have touched (folded, or flagged and
     # masked) without ever keeping its fold-correction as the answer --
-    # that correction gets thrown away below in favour of the local-
+    # that correction gets thrown away below in favor of the local-
     # median fill.
     detect_scratch = filled.copy()
     detect_result = _deglitch_run_core(
@@ -496,7 +503,7 @@ def _apply_custom_ordered_gapfill(app, sw, fname, data, ai_arr, gi_arr,
 
     filled[target_mask] = bad_val   # discard any fold-correction on caught gates
 
-    # Only gates *inside* the boundary may ever act as a valid neighbour
+    # Only gates *inside* the boundary may ever act as a valid neighbor
     # for the fill -- blank out everything outside it on a scratch copy so
     # the ordered fill below can't reach past the polygon's edge. Nothing
     # outside the boundary is reported back as changed regardless (only
@@ -507,8 +514,7 @@ def _apply_custom_ordered_gapfill(app, sw, fname, data, ai_arr, gi_arr,
 
     max_passes = max(1, int(app._custom_gapfill_n_passes.get()))
     use_median = app._custom_gapfill_method.get() == "median"
-    filled = _ordered_local_fill_core(work, bad_val, target_mask,
-                                      use_median, max_passes)
+    filled = _ordered_fill(work, bad_val, target_mask, use_median, max_passes)
 
     new_full = np.ma.masked_where(np.abs(filled - bad_val) <= 1.0e-5, filled)
 
@@ -581,8 +587,8 @@ def _compute_edit_values(app, sw, fname, data, ai_arr, gi_arr, mode,
                     "Nyquist velocity is 0.\n"
                     "Set a Nyquist value in the Editor Panel before applying.")
             return None
-        # Fold centre: manual entry, or computed from multiplier when in auto mode.
-        # Multiplier formula: fold_centre = (2 * mult - 1) * nyq
+        # Fold center: manual entry, or computed from multiplier when in auto mode.
+        # Multiplier formula: fold_center = (2 * mult - 1) * nyq
         #   x1.0 -> 1*nyq, x1.5 -> 2*nyq, x2.0 -> 3*nyq, …
         center_mode = getattr(app, "_unfold_center_mode", None)
         if center_mode is not None and center_mode.get() == "auto":
@@ -653,11 +659,11 @@ def _compute_edit_values(app, sw, fname, data, ai_arr, gi_arr, mode,
         # Gap Fill: detect folded gates the same way as the deglitch brush
         # (local median over the selection as hint, step = 2 * short_nyq),
         # but instead of snapping by an integer number of steps, replace
-        # the offending gate with the *local neighbourhood median* — a
+        # the offending gate with the *local neighborhood median* — a
         # spatially-smooth velocity estimate from the surrounding gates.
         # This is better for regions where the true velocity is uncertain
         # or noisy. Optionally also fills NaN/masked gates with the
-        # neighbourhood estimate when _gapfill_fill_nan is enabled.
+        # neighborhood estimate when _gapfill_fill_nan is enabled.
         short_nyq = app._get_deglitch_nyquist()
         if short_nyq is None or short_nyq <= 0:
             if warn:
@@ -672,7 +678,6 @@ def _compute_edit_values(app, sw, fname, data, ai_arr, gi_arr, mode,
         fill_nan = app._gapfill_fill_nan.get()
         nrays, ngates = data.shape
 
-        # --- selection-wide median as the long-Nyquist hint (same as deglitch) ---
         finite_mask = np.isfinite(brush_vals)
         valid_brush = brush_vals[finite_mask]
         if len(valid_brush) < 3 and not fill_nan:
@@ -698,9 +703,9 @@ def _compute_edit_values(app, sw, fname, data, ai_arr, gi_arr, mode,
             if not needs_fix:
                 continue
 
-            # Build a local neighbourhood (3×3 in ray/gate space) to
+            # Build a local neighborhood (3×3 in ray/gate space) to
             # estimate the true velocity, excluding the gate itself so a
-            # badly folded centre gate doesn't poison the estimate.
+            # badly folded center gate doesn't poison the estimate.
             r0_ = max(0, r_idx - 1);  r1_ = min(nrays,  r_idx + 2)
             g0_ = max(0, g_idx - 1);  g1_ = min(ngates, g_idx + 2)
             nbhd = data[r0_:r1_, g0_:g1_].ravel()
@@ -715,11 +720,27 @@ def _compute_edit_values(app, sw, fname, data, ai_arr, gi_arr, mode,
                     nbhd_vals.append(fv)
 
             if len(nbhd_vals) < 2:
-                continue   # not enough neighbours to estimate
+                continue   # not enough neighbors to estimate
 
             local_median = float(np.median(nbhd_vals))
             new_vals[i] = local_median
             changed[i] = True
+
+    elif mode == "force_unfold":
+        # Taste Test Widget: double-clicked bins. Options arrive in app._force_unfold_opts
+        # {nyquist, direction (0 auto / +1 / -1), max_steps}; the result goes back in opts["result"].
+        from edit.force_unfold import force_unfold_gates
+        opts = getattr(app, "_force_unfold_opts", None) or {}
+        nyq = float(opts.get("nyquist") or 0.0)
+        if nyq <= 0:
+            if warn:
+                messagebox.showwarning("Force unfold", "Nyquist velocity is 0. Enter one in the Taste Test window.")
+            return None
+        nv, kk, rr = force_unfold_gates(data, ai_arr, gi_arr, nyq, int(opts.get("direction", 0)),
+                                        int(opts.get("max_steps", 3)))
+        opts["result"] = {"k": kk.tolist(), "ref": rr.tolist(), "new": nv.tolist()}
+        new_vals[:] = nv
+        changed[:] = np.isfinite(brush_vals) & (kk != 0)
 
     elif mode == "delete_gate":
         # Set every selected gate to NaN (masked), regardless of its
@@ -793,6 +814,18 @@ def _apply_edit_core(app, panel, sw, fname, data, ai_arr, gi_arr, mode,
     if not getattr(panel, undo_flag_attr, False):
         app._push_undo([fname])
         setattr(panel, undo_flag_attr, True)
+        try:                                  # one log entry per brush stroke / boundary edit
+            extra = dict(getattr(app, "_edit_log_extra", None) or {})
+            kind = "brush" if undo_flag_attr == "_brush_undo_pushed" else "boundary"
+            app._edit_log_stroke = app._log_edit(kind, fname, mode=mode, gates=int(len(changed_ai)), **extra)
+        except Exception:
+            app._edit_log_stroke = None
+    else:
+        try:                                  # later dabs of the same stroke add to its gate count
+            if getattr(app, "_edit_log_stroke", None) is not None:
+                app._edit_log_stroke["gates"] += int(len(changed_ai))
+        except Exception:
+            pass
 
     data[changed_ai, changed_gi] = changed_vals
 
@@ -826,9 +859,7 @@ def _apply_edit_core(app, panel, sw, fname, data, ai_arr, gi_arr, mode,
     return True
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Public entry points
-# ══════════════════════════════════════════════════════════════════════════════
 
 def apply_brush(app, panel, canvas_x: int, canvas_y: int, mode: str, resolve_cmap=None):
     """Apply the active brush at the given canvas pixel position, on
@@ -847,13 +878,23 @@ def apply_brush(app, panel, canvas_x: int, canvas_y: int, mode: str, resolve_cma
     r_brush = max(0.0001, app._brush_radius_km.get())
 
     ai_arr, gi_arr = brush_gate_indices(sw, x_km, y_km, r_brush)
-    return _apply_edit_core(app, panel, sw, fname, data, ai_arr, gi_arr, mode,
-                            resolve_cmap, "_brush_undo_pushed")
+    app._edit_log_extra = {"radius_km": round(float(r_brush), 3), "center_km": [round(float(x_km), 3), round(float(y_km), 3)]}
+    ok = _apply_edit_core(app, panel, sw, fname, data, ai_arr, gi_arr, mode,
+                          resolve_cmap, "_brush_undo_pushed")
+    if not ok:                                   # say why nothing happened, so a silent brush is not a mystery
+        try:
+            n = int(len(ai_arr))
+            app.cursor_var.set(
+                f"Brush ({mode}, radius {r_brush:g} km): no gates under the brush" if n == 0 else
+                f"Brush ({mode}, radius {r_brush:g} km): {n} gate(s) under the brush, none needed changing")
+        except Exception:
+            pass
+    return ok
 
 
 def apply_boundary(app, panel, vertices_km, mode: str, resolve_cmap=None):
     """Apply *mode*'s edit math to every gate of *panel*'s currently-
-    displayed field whose centre falls inside the closed polygon
+    displayed field whose center falls inside the closed polygon
     *vertices_km* (an iterable of (x_km, y_km) vertices).
 
     Unlike apply_brush (called continuously while dragging a circle),
@@ -879,8 +920,15 @@ def apply_boundary(app, panel, vertices_km, mode: str, resolve_cmap=None):
     # not a continuous stroke, so always allow a fresh undo snapshot
     # rather than reusing the brush's "only push once per stroke" flag.
     panel._boundary_undo_pushed = False
-    return _apply_edit_core(app, panel, sw, fname, data, ai_arr, gi_arr,
-                            mode, resolve_cmap, "_boundary_undo_pushed")
+    app._edit_log_extra = {"polygon_km": [[round(float(x), 3), round(float(y), 3)] for x, y in vertices_km]}
+    ok = _apply_edit_core(app, panel, sw, fname, data, ai_arr, gi_arr,
+                          mode, resolve_cmap, "_boundary_undo_pushed")
+    if ok:
+        try:                                          # replayable by position (Cookbook)
+            app._cookbook_record_boundary(fname, mode, vertices_km, sweeps=app.sweep_index.get() + 1)
+        except Exception:
+            pass
+    return ok
 
 
 def apply_boundary_all_sweeps(app, panel, vertices_km, mode: str,
@@ -951,6 +999,15 @@ def apply_boundary_all_sweeps(app, panel, vertices_km, mode: str,
         return False
 
     app._push_undo_batch(snapshots)
+    try:
+        app._cookbook_record_boundary(fname, mode, vertices_km, sweeps=None)
+    except Exception:
+        pass
+    try:
+        app._log_edit("boundary_all_sweeps", fname, mode=mode, sweeps=len(snapshots),
+                      polygon_km=[[round(float(x), 3), round(float(y), 3)] for x, y in vertices_km])
+    except Exception:
+        pass
 
     other_panels_show_field = any(
         p is not panel and p.field_combo.get() == fname for p in app.panels)

@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 import numpy as np
 
 from readers.detect_format import detect_filetype
-from readers.nclock import serialized as _serialized
+from readers.nclock import serialized as _serialized, NC_LOCK as _NC_LOCK
 from readers import (
     DoradeFile,
     Grib2File,
@@ -23,18 +23,20 @@ from readers import (
     read_odim_h5, is_odim_h5,
     read_ukmo, is_ukmo,
     read_nexrad_level2, is_nexrad_level2,
+    read_nexrad_level3, is_nexrad_level3,
+    read_cinrad_any, is_cinrad_any,
+    read_sigmet,
+    read_nssl_lidar, is_nssl_lidar,
 )
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Radar data model
-# ══════════════════════════════════════════════════════════════════════════════
 
 class SweepData:
     """Single PPI sweep ready for rendering."""
     def __init__(self):
         self.azimuth     = None   # (nrays,)  degrees
         self.elevation   = None   # (nrays,)  degrees
-        self.ranges      = None   # (ngates,) metres
+        self.ranges      = None   # (ngates,) meters
         self.fixed_angle = 0.0
         self.fields      = {}     # name -> (nrays, ngates) float32 masked array
         # name -> (nrays, ngates) bool array, True where the source data
@@ -54,7 +56,7 @@ class SweepData:
 
 
 def sane_altitude_m(v, default=0.0):
-    """A radar altitude in metres, or `default` when the file holds a garbage value (some DORADE
+    """A radar altitude in meters, or `default` when the file holds a garbage value (some DORADE
     files carry e.g. -431602 km). Plausible range: -500 m .. 12 km."""
     try:
         v = float(v)
@@ -72,14 +74,29 @@ class RadarVolume:
         self.scan_time   = None
         self.latitude    = 0.0    # degrees_north
         self.longitude   = 0.0    # degrees_east
-        self.altitude    = 0.0    # metres MSL
+        self.altitude    = 0.0    # meters MSL
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # DORADE loader
-# ══════════════════════════════════════════════════════════════════════════════
+
+DORADE_STATS = {"c": 0, "python": 0, "reason": None}      # which reader loaded the DORADE files this session
+
 
 def _load_dorade(path) -> RadarVolume:
+    if os.environ.get("GURT_NATIVE_DORADE") == "0":
+        DORADE_STATS["reason"] = "GURT_NATIVE_DORADE=0"
+    else:                         # libgurt's C parser; None = unavailable or it declined the file -> Python reader
+        try:
+            from readers import dorade_native as _dn
+            v = _dn.load_dorade_native(path, RadarVolume, SweepData, sane_altitude_m)
+            if v is not None:
+                DORADE_STATS["c"] += 1
+                DORADE_STATS["reason"] = None
+                return v
+            DORADE_STATS["reason"] = _dn.STATUS.get("reason")
+        except Exception as e:                       # whatever goes wrong, the Python reader still loads the file
+            DORADE_STATS["reason"] = "C path failed: %s: %s" % (type(e).__name__, e)
+    DORADE_STATS["python"] += 1
     df  = DoradeFile(path)
     vol = RadarVolume()
     vol.radar_name  = getattr(df, "instrument_name", "Unknown")
@@ -146,6 +163,18 @@ def _load_dorade(path) -> RadarVolume:
     sw.elevation = np.array([r["elevation"] for r in df.rays], dtype="float32")
 
     # per-ray times, seconds since the first ray (kept so exports carry real ray times)
+    # platform navigation (ASIB) per ray, when the file carries it and it is not all zero / fill
+    try:
+        if all("asib" in r for r in df.rays):
+            nav = {k: np.array([r["asib"][k] for r in df.rays], dtype="float64") for k in
+                   ("ew_velocity", "ns_velocity", "vert_velocity", "heading")}
+            ok = all(np.all(np.isfinite(v)) and np.all(np.abs(v) < 400) for k, v in nav.items() if k != "heading")
+            if ok and np.nanmax(np.abs(nav["ew_velocity"])) + np.nanmax(np.abs(nav["ns_velocity"])) > 0:
+                sw.platform = {"ew": nav["ew_velocity"], "ns": nav["ns_velocity"], "vert": nav["vert_velocity"],
+                               "heading": nav["heading"]}
+    except (KeyError, TypeError):
+        pass
+
     try:
         t = np.array([r["jd"] * 86400.0 + r["tod"] for r in df.rays], dtype="float64")
         t -= t[0]
@@ -178,9 +207,7 @@ def _load_dorade(path) -> RadarVolume:
     return vol
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # GRIB2 (JMA) loader
-# ══════════════════════════════════════════════════════════════════════════════
 
 def _load_grib2(path) -> RadarVolume:
     """
@@ -250,9 +277,7 @@ def _load_grib2(path) -> RadarVolume:
     return vol
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # File format detection + dispatch
-# ══════════════════════════════════════════════════════════════════════════════
 #
 # detect_filetype() sniffs magic bytes (transparently unwrapping one level
 # of gzip/bz2) and returns a short tag: "DORADE", "GRIB", "NETCDF3",
@@ -270,22 +295,35 @@ def _load_grib2(path) -> RadarVolume:
 #   - "UNKNOWN": UKMO polar files have no documented magic number at all,
 #     so they always land here by design (see detect_format.py's module
 #     docstring) — is_ukmo() confirms them structurally instead. If that
-#     also fails the file is reported as unrecognised.
+#     also fails the file is reported as unrecognized.
 #
 # "NEXRAD_L2" is unambiguous by signature alone, but is_nexrad_level2() is
 # still run as a cheap defensive check so a truncated/corrupt file that
 # happens to pass the magic-byte test fails with a clear message here
 # rather than a confusing traceback inside the reader.
 
-@_serialized
 def load_radar_file(path) -> RadarVolume:
+    """Read any supported radar file. Only the netCDF / HDF5 / GRIB readers take the
+    process-wide library lock (readers.nclock): the others are plain Python / numpy /
+    libgurt, so a background prefetch of one file no longer blocks the foreground
+    load of another."""
     ftype = detect_filetype(path)
+    if ftype in ("GRIB", "NETCDF3", "NETCDF4", "ODIM_H5"):
+        with _NC_LOCK:
+            return _load_radar_file(path, ftype)
+    return _load_radar_file(path, ftype)
+
+
+def _load_radar_file(path, ftype) -> RadarVolume:
 
     if ftype == "DORADE":
         return _load_dorade(path)
 
     if ftype == "GRIB":
         return _load_grib2(path)
+
+    if ftype in ("NETCDF3", "NETCDF4") and is_nssl_lidar(path):
+        return read_nssl_lidar(path, RadarVolume=RadarVolume, SweepData=SweepData)
 
     if ftype == "NETCDF3":
         return read_cfradial(path, RadarVolume=RadarVolume, SweepData=SweepData)
@@ -312,18 +350,37 @@ def load_radar_file(path) -> RadarVolume:
             )
         return read_nexrad_level2(path, RadarVolume, SweepData)
 
-    if ftype == "UNKNOWN":
+    if ftype == "NEXRAD_L3":
+        if not is_nexrad_level3(path):
+            raise RuntimeError(
+                f"NEXRAD Level III header found but the product code is not one GURT "
+                f"decodes: {os.path.basename(path)}")
+        return read_nexrad_level3(path, RadarVolume, SweepData)
+
+    if ftype == "SIGMET":
+        return read_sigmet(path, RadarVolume=RadarVolume, SweepData=SweepData)
+
+    if ftype == "CINRAD":
+        return read_cinrad_any(path, RadarVolume=RadarVolume, SweepData=SweepData)
+
+    if ftype in ("UNKNOWN", "UKMO"):
         # UKMO polar files have no documented magic number, so they always
         # land here — confirm structurally before giving up.
         if is_ukmo(path):
             return read_ukmo(path, RadarVolume=RadarVolume, SweepData=SweepData)
-        raise RuntimeError(f"Unrecognised format: {os.path.basename(path)}")
+        # legacy CINRAD (SA/SB/CC/CD) has no reliable magic either
+        try:
+            if is_cinrad_any(path):
+                return read_cinrad_any(path, RadarVolume=RadarVolume, SweepData=SweepData)
+        except Exception:
+            pass
+        raise RuntimeError(f"Unrecognized format: {os.path.basename(path)}")
 
     raise RuntimeError(
         f"Unsupported format '{ftype}' detected for {os.path.basename(path)}\n"
         "GURT's readers/ package currently handles: DORADE, GRIB2 (JMA), "
-        "CfRadial (.nc), ODIM_H5, UKMO polar files, NEXRAD Level II.\n"
-        "(MDV, NEXRAD Level III, UF, SIGMET/IRIS are detected but have no "
-        "reader yet.)"
+        "CfRadial (.nc), NSSL CLAMPS lidar (.cdf), ODIM_H5, UKMO polar files, NEXRAD Level II / III, "
+        "SIGMET/IRIS and CINRAD.\n"
+        "(MDV and UF are detected but have no reader yet.)"
     )
 

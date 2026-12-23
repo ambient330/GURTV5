@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+libgurt/libgurtii.so
+libgurt/libgurt.dylib
+*.log
+
+third_party/

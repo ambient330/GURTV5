@@ -4,7 +4,7 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""DREADER vortex detection / isolation / tracking as a PPI overlay tool.
+"""GURT-view: DREADER vortex detection / isolation / tracking as a PPI overlay tool.
 
 Analysis menu:
   Vortex tracking: draw search box...
@@ -40,10 +40,12 @@ from tkinter import filedialog, messagebox
 import numpy as np
 from vispy.scene import visuals
 
-from dreader_detect import (detect_vortices, detect_in_box, isolate_detections, track_vortices,
-                            detections_to_csv, BoxFollower, WindSwath, swath_to_csv, swath_to_ascii, swath_field_for_sweep, CRITERIA, latlon_to_xy_km,
+from dreader_detect import (detect_vortices, detect_in_box, detect_at_point, detect_from_gates, vadj_for_point, isolate_detections, track_vortices,
+                            detections_to_csv, finalize_vgmax, BoxFollower, WindSwath, swath_to_csv, swath_to_ascii, swath_field_for_sweep, CRITERIA, latlon_to_xy_km, xy_km_to_latlon,
                             _unix as sweep_time)
 from dreader_xsect import is_velocity_field
+import time_height as _th
+import vortex_derived as _vd
 
 LINE_C = (0.0, 0.0, 0.0, 1.0)
 _FONT = {"family": ["Times New Roman", "Times", "Liberation Serif", "DejaVu Serif"],
@@ -53,7 +55,7 @@ TRACK_MODES = ["Path + points", "Points only", "Off"]
 
 
 def _sane_alt(v):
-    """Radar altitude in metres; 0 when the file holds a garbage value (see gurt_core.sane_altitude_m)."""
+    """Radar altitude in meters; 0 when the file holds a garbage value (see gurt_core.sane_altitude_m)."""
     try:
         from gurt_core import sane_altitude_m
         return sane_altitude_m(v)
@@ -68,13 +70,20 @@ def _rgba(name):
 DEFAULTS = {
     "criterion": CRITERIA[0], "polarity": "Cyclonic", "min_azshear": 0.02, "azshear_radius_m": 500.0,
     "maxdiam_m": 2000.0, "mindeltav": 30.0, "extremapct": 90.0, "maxtors": 10,
-    "follow_scale": 1.0, "max_misses": 4, "predict": 1, "track_after_seed": 1,
+    "follow_scale": 1.0, "max_misses": 4, "predict": 1, "track_after_seed": 1, "same_sweep": 1, "fill_column": 1,
     "maxtimediff": 600.0, "maxelevdiff": 2.0, "maxlatdiff": 0.03, "maxlondiff": 0.03,
     "mindetects": 3, "deltz": 0.0,
     "swath_smooth_m": 200.0, "swath_res_m": 100.0, "swath_min_ms": 20.0,
+    "manual_half_km": 1.5, "manual_advance": 1, "manual_pick": "One click (center)", "track_field": "", "vgmax_field": 1, "adj_factor": "Wurman 2021", "adj_window": "Tracked window only", "adj_vg_method": "Alexander / DREADER (signed)",
+    "adj_height_alpha": 0.0, "adj_height_floor_m": 100.0, "adj_taper_km": 3.0,
+    "swath_product": "Vgmax (Wurman 2021)", "fit_radius_km": 1.0, "beamwidth": 1.0, "w21_fold": 1, "plot_smooth_s": 60.0,
 }
+SWATH_PRODUCTS = ["Vgmax (Wurman 2021)", "Velocity magnitude"]
+MANUAL_PICKS = ["One click (center)", "Two clicks (inbound + outbound gate)"]
 # (label, key, kind, options): kind in head / float / int / choice / bool
 FIELDS = [
+    ("TRACKED FIELD", None, "head", None),
+    ("Field to track on (blank = the viewed field if it is a velocity)", "track_field", "str", None),
     ("DETECTION CRITERION", None, "head", None),
     ("Locate by", "criterion", "choice", list(CRITERIA)),
     ("Rotation sense", "polarity", "choice", ["Cyclonic", "Anticyclonic", "Either"]),
@@ -85,11 +94,29 @@ FIELDS = [
     ("Extrema percentile (%)", "extremapct", "float", None),
     ("BOX TRACKING (one vortex)", None, "head", None),
     ("Track through folder after seeding", "track_after_seed", "bool", None),
+    ("Next file at the same sweep (skip the other tilts while tracking)", "same_sweep", "bool", None),
+    ("Then fill the other tilts of each volume automatically (for time-height plots)", "fill_column", "bool", None),
     ("Predict motion for the follow box", "predict", "bool", None),
     ("Follow-box size (x drawn box)", "follow_scale", "float", None),
     ("Max consecutive missed sweeps", "max_misses", "int", None),
     ("Max time gap to last detection (s)", "maxtimediff", "float", None),
+    ("MANUAL MODE (click each frame)", None, "head", None),
+    ("How each frame is picked", "manual_pick", "choice", MANUAL_PICKS),
+    ("Swath half-width around each click (km)", "manual_half_km", "float", None),
+    ("Advance to the next frame after each click", "manual_advance", "bool", None),
     ("WIND SWATH (box tracking)", None, "head", None),
+    ("Also add VADJ / VG_ADJ fields to each tracked sweep", "vgmax_field", "bool", None),
+    ("Aspect correction for VADJ / VG_ADJ", "adj_factor", "choice", ["Wurman 2021", "DREADER"]),
+    ("VG_ADJ is built as", "adj_vg_method", "choice", ["Alexander / DREADER (signed)", "Wurman 2021 (magnitude)"]),
+    ("Height scale: wind-speed profile exponent (0 = off)", "adj_height_alpha", "float", None),
+    ("Height scale: gates at or below this beam height are left alone (m)", "adj_height_floor_m", "float", None),
+    ("VADJ / VG_ADJ cover", "adj_window", "choice", ["Tracked window only", "Whole sweep (tapered)"]),
+    ("Whole sweep: fade the correction out over (km)", "adj_taper_km", "float", None),
+    ("Swath product", "swath_product", "choice", SWATH_PRODUCTS),
+    ("RMW fit patch radius (km; same as the axisymmetric patch radius)", "fit_radius_km", "float", None),
+    ("Radar beam width for the aspect correction (deg)", "beamwidth", "float", None),
+    ("RMW / Vp plot: rolling-median window (s, 0 = raw)", "plot_smooth_s", "float", None),
+    ("Vgmax: fold theta to 0-90 deg (off = formula literally)", "w21_fold", "bool", None),
     ("Velocity-magnitude smoothing (m)", "swath_smooth_m", "float", None),
     ("Swath grid resolution (m)", "swath_res_m", "float", None),
     ("Swath outline contour (m/s)", "swath_min_ms", "float", None),
@@ -173,6 +200,12 @@ class _CanvasVisuals:
             self.trk_pts.visible = True
 
 
+# plots in the vortex window built by vortex_derived (the first five need only the detection table, the rest read the radar files)
+_DERIVED_PLOTS = ("Lean with height", "Size (diameter, RMW)", "Intensity by height band", "Track map", "Column summary",
+                  "Wind profiles", "Cross-sections", "Echo hole and dual-pol", "Vorticity methods")
+_DERIVED_NEEDS_DATA = ("Wind profiles", "Cross-sections", "Echo hole and dual-pol", "Vorticity methods")
+
+
 class DetectTool:
     def __init__(self, app):
         self.app = app
@@ -182,6 +215,10 @@ class DetectTool:
         self.tracks = []            # list of lists of detection indices
         self.tracked = False
         self.notes = []             # one-line messages for the results window
+        self.th = dict(_th.DEFAULTS)
+        self.th.update(_vd.DEFAULTS)
+        self._der = None
+        self._der_key = None    # time-height plot options
         self.track_mode = TRACK_MODES[0]   # how the track is mapped on the radar canvas
         # search box
         self.box_picking = False
@@ -198,34 +235,48 @@ class DetectTool:
         self._visited = []
         self._swath_meta = {}
         self._resize_job = None
+        self.manual_active = False
+        self._man = []              # manual detections in click order
+        self._man_pend = None       # first pick of a two-click frame: (path, sweep index, x_km, y_km)
+        self._man_win = None
+        self._man_status = None
 
-    # ───────────────────────────────────────────── settings dialog
     def open_settings(self):
         win = tk.Toplevel(self.app)
         win.title("Vortex detection / tracking settings")
-        win.resizable(False, False)
+        win.resizable(False, True)
         win.configure(bg="#1a1a2e")
+        # the option list is long: scroll it, and keep the OK button pinned below so it can never be off-screen
+        bar = tk.Frame(win, bg="#1a1a2e")
+        bar.pack(side="bottom", fill="x")
+        cv = tk.Canvas(win, bg="#1a1a2e", highlightthickness=0)
+        sb = tk.Scrollbar(win, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        cv.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(cv, bg="#1a1a2e")
+        cv.create_window((0, 0), window=body, anchor="nw")
         vars_ = {}
         row = 0
         for label, key, kind, opts in FIELDS:
             if kind == "head":
-                tk.Label(win, text=label, bg="#1a1a2e", fg="#9fb4ff",
+                tk.Label(body, text=label, bg="#1a1a2e", fg="#9fb4ff",
                          font=("TkDefaultFont", 9, "bold")).grid(row=row, column=0, columnspan=2,
                                                                 sticky="w", padx=10, pady=(8, 2))
                 row += 1
                 continue
-            tk.Label(win, text=label, bg="#1a1a2e", fg="white", anchor="w").grid(
+            tk.Label(body, text=label, bg="#1a1a2e", fg="white", anchor="w").grid(
                 row=row, column=0, sticky="w", padx=10, pady=3)
             if kind == "choice":
                 v = tk.StringVar(value=str(self.settings[key]))
-                tk.OptionMenu(win, v, *opts).grid(row=row, column=1, sticky="ew", padx=10, pady=2)
+                tk.OptionMenu(body, v, *opts).grid(row=row, column=1, sticky="ew", padx=10, pady=2)
             elif kind == "bool":
                 v = tk.IntVar(value=int(bool(self.settings[key])))
-                tk.Checkbutton(win, variable=v, bg="#1a1a2e", activebackground="#1a1a2e",
+                tk.Checkbutton(body, variable=v, bg="#1a1a2e", activebackground="#1a1a2e",
                                selectcolor="#333").grid(row=row, column=1, sticky="w", padx=10)
             else:
                 v = tk.StringVar(value=str(self.settings[key]))
-                tk.Entry(win, textvariable=v, width=11, bg="#fff").grid(row=row, column=1, padx=10, pady=3)
+                tk.Entry(body, textvariable=v, width=11, bg="#fff").grid(row=row, column=1, padx=10, pady=3)
             vars_[key] = (v, kind)
             row += 1
 
@@ -236,16 +287,33 @@ class DetectTool:
                         self.settings[k] = v.get()
                     elif kind == "bool":
                         self.settings[k] = int(v.get())
+                    elif kind == "str":
+                        self.settings[k] = v.get().strip()
                     elif kind == "int":
                         self.settings[k] = int(float(v.get()))
                     else:
                         self.settings[k] = float(v.get())
                 except ValueError:
                     pass
-            win.destroy()
-        tk.Button(win, text="OK", command=ok, width=8).grid(row=row, column=0, columnspan=2, pady=10)
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
+        tk.Button(bar, text="OK", command=ok, width=10).pack(pady=8)
 
-    # ───────────────────────────────────────────── helpers
+        def fit():
+            body.update_idletasks()
+            cv.configure(scrollregion=(0, 0, body.winfo_reqwidth(), body.winfo_reqheight()))
+            h = min(body.winfo_reqheight(), max(300, win.winfo_screenheight() - 160))
+            cv.configure(width=body.winfo_reqwidth(), height=h)
+        fit()
+
+        def wheel(e):
+            cv.yview_scroll(-1 if (getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4) else 1, "units")
+        win.bind("<MouseWheel>", wheel)
+        win.bind("<Button-4>", wheel)
+        win.bind("<Button-5>", wheel)
+
     def _current_path(self):
         a = self.app
         try:
@@ -254,6 +322,9 @@ class DetectTool:
             return "current"
 
     def _pick_field(self, sweep, panel_field):
+        want = str(self.settings.get("track_field", "") or "").strip()
+        if want and want in sweep.fields:                      # explicit choice in the settings wins
+            return want
         if panel_field in sweep.fields and is_velocity_field(panel_field):
             return panel_field
         for n in sweep.fields:
@@ -280,7 +351,6 @@ class DetectTool:
         return {"min_azshear": st["min_azshear"], "polarity": st["polarity"],
                 "radius_m": st["azshear_radius_m"]}
 
-    # ───────────────────────────────────────────── search box (drag on a PPI panel)
     def begin_box(self):
         if self.app.volume is None:
             messagebox.showinfo("Vortex tracking", "Open a radar file first.")
@@ -295,7 +365,7 @@ class DetectTool:
             self.box_picking = False
             self._box_start = None
             self._preview = None
-            self.app.cursor_var.set("Cursor: —")
+            self.app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
             self._redraw_all()
 
     def box_press(self, panel, x, y):
@@ -323,7 +393,7 @@ class DetectTool:
         self._box_start = None
         self._preview = None
         self.box_picking = False
-        self.app.cursor_var.set("Cursor: —")
+        self.app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
         if box is None or (box[1] - box[0]) < 0.05 or (box[3] - box[2]) < 0.05:
             self._redraw_all()
             messagebox.showinfo("Vortex tracking", "The box is too small - drag a larger area.")
@@ -332,7 +402,273 @@ class DetectTool:
         self._box_src = (self._current_path(), int(self.app.sweep_index.get()))
         self._seed_and_track(panel, box)
 
-    # ───────────────────────────────────────────── box tracking
+
+    def manual_panel(self):
+        """Open the manual-tracking control window (Start / Stop / Skip / Undo)."""
+        if self.app.volume is None:
+            messagebox.showinfo("Manual vortex tracking", "Open a radar file first.")
+            return
+        if self._man_win is not None:
+            try:
+                self._man_win.lift()
+                return
+            except Exception:
+                self._man_win = None
+        win = tk.Toplevel(self.app)
+        win.title("Manual vortex tracking")
+        win.transient(self.app)
+        self._man_win = win
+        self._man_status = tk.StringVar(value="Stopped.")
+        tk.Label(win, textvariable=self._man_status, justify="left", anchor="w", width=56, wraplength=420).pack(
+            padx=10, pady=(10, 4), fill="x")
+        row = tk.Frame(win)
+        row.pack(padx=10, pady=6)
+        self._man_btns = {}
+        for key, text, cmd in (("start", "Start", self.manual_start), ("stop", "Stop + analyze", self.manual_stop),
+                               ("skip", "Skip frame", self.manual_skip), ("undo", "Undo last", self.manual_undo)):
+            b = tk.Button(row, text=text, width=13, command=cmd)
+            b.pack(side="left", padx=3)
+            self._man_btns[key] = b
+        tk.Label(win, justify="left", anchor="w", wraplength=420, fg="#555555",
+                 text="Start, then left-click the vortex center on each frame (or, if Settings > How each frame is picked is "
+                      "set to two clicks, the inbound gate and the outbound gate: the center is their midpoint and the RMW "
+                      "half their separation). After a click the viewer moves to the "
+                      "next sweep (then the next file). Skip frame moves on without a detection; Undo removes the last "
+                      "one and steps back. Stop builds the track, Vgmax swath and plots.").pack(padx=10, pady=(0, 10))
+        win.protocol("WM_DELETE_WINDOW", self._man_close)
+        self._man_refresh()
+
+    def _man_close(self):
+        if self.manual_active and self._man and not messagebox.askyesno(
+                "Manual vortex tracking", "Stop and analyze the clicks so far?\n(No = keep clicking.)"):
+            return
+        if self.manual_active:
+            self.manual_stop()
+        w, self._man_win = self._man_win, None
+        if w is not None:
+            w.destroy()
+
+    def _man_refresh(self, msg=None):
+        if self._man_win is None:
+            return
+        n = len(self._man)
+        base = (f"Manual tracking ON - click the vortex center.  {n} detection(s)." if self.manual_active
+                else f"Stopped.  {n} detection(s) from the last run." if n else "Stopped.")
+        self._man_status.set(msg or base)
+        st = {"start": "disabled" if self.manual_active else "normal",
+              "stop": "normal" if self.manual_active else "disabled",
+              "skip": "normal" if self.manual_active else "disabled",
+              "undo": "normal" if self.manual_active and self._man else "disabled"}
+        for k, b in self._man_btns.items():
+            b.config(state=st[k])
+
+    def manual_start(self):
+        if self.app.volume is None:
+            messagebox.showinfo("Manual vortex tracking", "Open a radar file first.")
+            return
+        self.manual_active = True
+        self.box_picking = False
+        self._man_pend = None
+        self.app.bind("<Escape>", self.manual_cancel, add="+")
+        self._man = []
+        self.dets, self.track_ids, self.tracks, self.tracked = [], [], [], False
+        self.swath = self.swath_grid = None
+        self.user_box = self._box_src = None
+        self.notes = []
+        self.app.cursor_var.set("Manual vortex tracking: left-click the vortex center on each frame")
+        self._man_refresh()
+        self._redraw_all()
+
+    def _man_sync(self):
+        n = len(self._man)
+        self.dets = list(self._man)
+        self.track_ids = [1] * n
+        self.tracks = [list(range(n))] if n else []
+        self.tracked = False
+        for i, d in enumerate(self.dets):
+            d["seed"] = (i == 0)
+        self._redraw_all()
+
+    def manual_click(self, panel, x, y):
+        app = self.app
+        if app.volume is None:
+            return
+        path, si = self._current_path(), int(app.sweep_index.get())
+        if "loading" in str(app.file_var.get()):
+            self._man_refresh("The file is still loading - click again in a moment.")
+            return
+        sw = app.volume.sweeps[si]
+        if getattr(sw, "scan_type", "ppi") == "rhi":
+            self._man_refresh("This sweep is an RHI - manual tracking needs PPI sweeps.")
+            return
+        pf = panel.current_field_info() if panel is not None else None
+        field = self._pick_field(sw, pf[0] if pf else None)
+        if field is None:
+            self._man_refresh("No velocity field in this sweep.")
+            return
+        why = []
+        two = str(self.settings.get("manual_pick", "")).lower().startswith("two")
+        if two:
+            pend = self._man_pend
+            if pend is None or (pend[0], pend[1]) != (path, si):      # first pick of this frame
+                self._man_pend = (path, si, x, y)
+                self._man_refresh("First gate picked - now click the other one (one inbound, one outbound). "
+                                  "Right-click or Esc cancels the pick.")
+                self._redraw_all()
+                return
+        try:
+            if two:
+                det = detect_from_gates(sw, field, (pend[2], pend[3]), (x, y), app.volume.latitude, app.volume.longitude,
+                                        file_id=path, sweep_index=si, vol=app.volume, why=why)
+                self._man_pend = None
+                if det is not None:
+                    det["pick_gates"] = True
+            else:
+                det = detect_at_point(sw, field, (x, y), app.volume.latitude, app.volume.longitude,
+                                      radius_km=float(self.settings.get("fit_radius_km", 1.0) or 1.0),
+                                      file_id=path, sweep_index=si, vol=app.volume, why=why)
+        except Exception as e:
+            import traceback
+            print(traceback.format_exc())
+            self._man_refresh(f"Detection failed: {e}")
+            return
+        if det is None:
+            self._man_refresh("No vortex fit here: " + (why[0] if why else "unknown") + ".")
+            return
+        # one detection per frame: a second click on the same sweep replaces the first
+        self._man = [d for d in self._man if not (d["file"] == path and d["sweep"] == si)]
+        self._man.append(det)
+        self._man_sync()
+        self._man_refresh(f"{len(self._man)} detection(s).  Last: RMW {det['rmw_m']:.0f} m, "
+                          f"dV {det['delta_v']:.0f} m/s.")
+        if int(self.settings.get("manual_advance", 1)):
+            self._man_advance()
+
+    def _man_advance(self):
+        """Move the viewer to the next PPI sweep of this file, else sweep 0 of the next file. With "same sweep" on (the default)
+        it goes straight to the next file at the same sweep number instead."""
+        app = self.app
+        vol = app.volume
+        si = int(app.sweep_index.get())
+        same = bool(self.settings.get("same_sweep", 1))
+        for j in (() if same else range(si + 1, len(vol.sweeps))):
+            if getattr(vol.sweeps[j], "scan_type", "ppi") != "rhi" and vol.sweeps[j].fields:
+                app.sweep_index.set(j)
+                app._schedule_refresh()
+                return True
+        files = list(getattr(app, "file_list", []) or [])
+        if files and app.file_index < len(files) - 1:
+            app.sweep_index.set(si if same else 0)
+            app.file_index += 1
+            app._schedule_load()
+            return True
+        self._man_refresh(f"{len(self._man)} detection(s). That was the last frame - press Stop + analyze.")
+        return False
+
+    def manual_skip(self):
+        if self.manual_active and self.app.volume is not None:
+            self._man_pend = None
+            self._man_advance()
+
+    def manual_undo(self):
+        if self.manual_active and self._man_pend is not None:        # take back a half-finished two-click frame first
+            self._man_pend = None
+            self._man_refresh("Pick canceled.")
+            self._redraw_all()
+            return
+        if not (self.manual_active and self._man):
+            return
+        d = self._man.pop()
+        self._man_sync()
+        app = self.app
+        files = list(getattr(app, "file_list", []) or [])
+        if d["file"] != self._current_path() and d["file"] in files:
+            app.file_index = files.index(d["file"])
+            app.sweep_index.set(d["sweep"])
+            app._schedule_load()
+        else:
+            app.sweep_index.set(d["sweep"])
+            app._schedule_refresh()
+        self._man_refresh()
+
+    def manual_cancel(self, *_):
+        if self.manual_active and self._man_pend is not None:
+            self._man_pend = None
+            self._man_refresh("Pick canceled.")
+            self._redraw_all()
+            return
+        if self.manual_active:
+            self.manual_active = False
+            self.app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
+            self._man_refresh()
+
+    def manual_stop(self):
+        """End manual mode: sort the clicks, track them, add the Vgmax swath and open the results."""
+        app, st = self.app, self.settings
+        self.manual_active = False
+        app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
+        dets = sorted(self._man, key=lambda d: (d["time"], d["sweep"]))
+        self._man_refresh()
+        if not dets:
+            return
+        clicks = list(dets)
+        self.notes = []
+        if st.get("same_sweep", 1) and st.get("fill_column", 1):
+            app.cursor_var.set("Filling the other tilts of each volume…")
+            app.update_idletasks()
+            self.swath = None
+            extra = self._man_fill(clicks)
+            dets = sorted(clicks + extra, key=lambda d: (d["time"], d["sweep"]))
+        track = list(range(len(dets)))
+        track_vortices(dets, track, deltz=st["deltz"])
+        self._finalize_w21(dets)
+        self._man = list(clicks)
+        self.dets, self.track_ids, self.tracks, self.tracked = dets, [1] * len(dets), [track], True
+        for d in dets:
+            d["seed"] = (d is clicks[0])
+        self.notes = [f"Manual track: {len(clicks)} click(s), field {dets[0]['field']}, RMW fit radius "
+                      f"{float(st.get('fit_radius_km', 1.0)):g} km (axisymmetric-patch rule)."] + self.notes
+        if len(dets) > len(clicks):
+            self.notes.append(f"Other tilts: {len(dets) - len(clicks)} detection(s) filled in automatically.")
+        if len(clicks) < 4:
+            self.notes.append("Fewer than 4 clicks: track motion (Vp) is not computed, so Vgmax has no translation term. "
+                              "Click at least 4 frames.")
+        self.swath, self.swath_grid, self._visited = None, None, []
+        half = max(0.2, float(st.get("manual_half_km", 1.5) or 1.5))
+        try:
+            app.cursor_var.set("Building the wind swath…")
+            app.update_idletasks()
+            vc = (None, None)
+            for d in dets:
+                path = d["file"]
+                if vc[0] != path:
+                    vc = (path, app.volume if path == self._current_path() else app._load_fn(path))
+                vol = vc[1]
+                sw = vol.sweeps[d["sweep"]]
+                if self.swath is None:
+                    self.swath = WindSwath(dets[0]["lat"], dets[0]["lon"], st["swath_smooth_m"])
+                    self._swath_meta = {"sensor": str(getattr(vol, "radar_name", "") or "Radar"),
+                                        "alt": _sane_alt(getattr(vol, "altitude", 0.0) or 0.0),
+                                        "radar_lat": float(vol.latitude), "radar_lon": float(vol.longitude),
+                                        "unix": float(dets[0]["time"])}
+                cx, cy = d["x_km"], d["y_km"]
+                d["vg_box"] = (cx - half, cx + half, cy - half, cy + half)
+                self.swath.add(sw, d["field"], (cx - half, cx + half, cy - half, cy + half),
+                               vol.latitude, vol.longitude, det=d)
+                if path not in self._visited:
+                    self._visited.append(path)
+            self.swath_grid = self._make_swath_grid()
+            self._add_swath_field()
+            self._add_vgmax_field()
+        except Exception as e:
+            import traceback
+            print(traceback.format_exc())
+            self.notes.append(f"Swath not built: {e}")
+        finally:
+            app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
+        self._redraw_all()
+        self._show_results(f"manual track ({len(dets)} detections)")
+
     def rerun_box(self):
         if self.user_box is None or self._box_src is None:
             messagebox.showinfo("Vortex tracking", "Draw a search box first.")
@@ -365,6 +701,7 @@ class DetectTool:
             app.cursor_var.set("Searching the box…")
             app.update_idletasks()
             why = []
+            self._sync_fit()
             seed = detect_in_box(sw, field, box, vol.latitude, vol.longitude,
                                  file_id=path, sweep_index=si, vol=vol, why=why, **kw)
         except Exception as e:
@@ -373,7 +710,7 @@ class DetectTool:
             messagebox.showerror("Vortex tracking", f"Detection failed:\n\n{e}")
             return
         finally:
-            app.cursor_var.set("Cursor: —")
+            app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
         if seed is None:
             self.dets, self.track_ids, self.tracks, self.tracked = [], [], [], False
             self._redraw_all()
@@ -390,12 +727,15 @@ class DetectTool:
                       f"criterion {st['criterion']} / {st['polarity'].lower()}."]
         dets = [seed]
         self.swath = WindSwath(seed["lat"], seed["lon"], st["swath_smooth_m"])
-        self.swath.add(sw, field, box, vol.latitude, vol.longitude)
+        self.swath.add(sw, field, box, vol.latitude, vol.longitude, det=seed)
         self._visited = [path]
         self._swath_meta = {"sensor": str(getattr(vol, "radar_name", "") or "Radar"),
                             "alt": _sane_alt(getattr(vol, "altitude", 0.0) or 0.0),
                             "radar_lat": float(vol.latitude), "radar_lon": float(vol.longitude),
                             "unix": float(seed["time"])}
+        extra0 = []
+        if st.get("same_sweep", 1) and st.get("fill_column", 1):
+            extra0 = self._fill_volume(vol, path, seed, si, field, (0.0, 0.0), 0.5 * (box[1] - box[0]), 0.5 * (box[3] - box[2]))
         files = list(getattr(app, "file_list", []) or [])
         if st["track_after_seed"] and path in files:
             half_x, half_y = 0.5 * (box[1] - box[0]), 0.5 * (box[3] - box[2])
@@ -404,19 +744,47 @@ class DetectTool:
             dets = list(reversed(bwd)) + [seed] + fwd
             self.notes.append(f"Forward: {len(fwd)} detection(s), {why_f}.")
             self.notes.append(f"Backward: {len(bwd)} detection(s), {why_b}.")
+        dets.extend(extra0)
+        nfill = sum(1 for d in dets if d.get("column_fill"))
+        if nfill:
+            self.notes.append(f"Other tilts: {nfill} detection(s) filled in automatically around the tracked sweep.")
         dets.sort(key=lambda d: (d["time"], d["sweep"]))
         track = list(range(len(dets)))
         track_vortices(dets, track, deltz=st["deltz"])
+        self._finalize_w21(dets)
         self.dets, self.track_ids = dets, [1] * len(dets)
         self.tracks, self.tracked = [track], True
-        self.swath_grid = self.swath.grid(st["swath_res_m"]) if self.swath else None
+        self.swath_grid = self._make_swath_grid()
         self._add_swath_field()
+        self._add_vgmax_field()
         self._redraw_all()
         self._show_results(f"box track ({len(dets)} detections)")
 
+    def _sync_fit(self):
+        """Hand the RMW-fit patch radius to the detector (a module setting, like the W21 fold)."""
+        import dreader_detect
+        try:
+            r = float(self.settings.get("fit_radius_km", 1.0))
+        except (TypeError, ValueError):
+            r = 1.0
+        dreader_detect.FIT_RADIUS_KM = r if r > 0 else 1.0
+
+    def _finalize_w21(self, dets):
+        import dreader_modes
+        dreader_modes.W21_FOLD_THETA = bool(self.settings.get("w21_fold", 1))
+        finalize_vgmax(dets, float(self.settings.get("beamwidth", 1.0) or 1.0))
+
+    def _swath_is_vgmax(self):
+        return str(self.settings.get("swath_product", SWATH_PRODUCTS[0])).startswith("Vgmax")
+
+    def _make_swath_grid(self):
+        if not self.swath:
+            return None
+        return self.swath.grid(self.settings["swath_res_m"], "vgmax" if self._swath_is_vgmax() else "velmag")
+
     def _add_swath_field(self):
-        """Put the swath on every visited volume as the plottable field VMAG_SWATH."""
-        app, name = self.app, "VMAG_SWATH"
+        """Put the swath on every visited volume as the plottable field VGMAX_SWATH (or VMAG_SWATH)."""
+        app, name = self.app, ("VGMAX_SWATH" if self._swath_is_vgmax() else "VMAG_SWATH")
         if self.swath_grid is None:
             return
         n = 0
@@ -449,6 +817,166 @@ class DetectTool:
         app._invalidate_render_cache(field_name=name)
         app._schedule_refresh()
 
+    def _add_vgmax_field(self):
+        """VADJ and VG_ADJ on every tracked sweep: the tracked velocity field times the aspect-ratio correction (VADJ,
+        signed) and the ground-relative version (VG_ADJ: Alexander's signed cross-beam translation term by default, or the Wurman 2021
+        Vgmax magnitude, plus the optional beam-height scale),
+        inside that detection's box (box tracking) or click window (manual). Same function as the recipe op
+        vortex_adjust, so the two agree."""
+        if not int(self.settings.get("vgmax_field", 1)):
+            return
+        app, st = self.app, self.settings
+        names = ("VADJ", "VG_ADJ")
+        half = max(0.2, float(st.get("manual_half_km", 1.5) or 1.5))
+        factor = "dreader" if str(st.get("adj_factor", "")).lower().startswith("d") else "w21"
+        whole = str(st.get("adj_window", "")).lower().startswith("whole")
+        method = "w21" if str(st.get("adj_vg_method", "")).lower().startswith("w") else "alexander"
+        n, files = 0, []
+        for d in self.dets:
+            if "vda" not in d:
+                continue
+            box = d.get("vg_box") or d.get("box")
+            path = d["file"]
+            try:
+                vol = app.volume if path == self._current_path() else app._load_fn(path)
+                sw = vol.sweeps[d["sweep"]]
+                res = vadj_for_point(sw, d["field"], (d["x_km"], d["y_km"]), vp=d.get("vp", 0.0),
+                                     fit_override=({"fit_diam_m": d["fit_diam_m"], "ext_min": d["ext_min"], "ext_max": d["ext_max"]}
+                                                   if d.get("pick_gates") else None),
+                                     vp_dir=d.get("trans_dir", 0.0) or 0.0,
+                                     beamwidth_deg=float(st.get("beamwidth", 1.0) or 1.0), factor=factor,
+                                     half_km=half, fit_radius_km=float(st.get("fit_radius_km", 1.0) or 1.0), box_km=box,
+                                     whole=whole, taper_km=float(st.get("adj_taper_km", 3.0) or 3.0),
+                                     method=method, height_alpha=float(st.get("adj_height_alpha", 0.0) or 0.0),
+                                     height_floor_m=float(st.get("adj_height_floor_m", 100.0) or 100.0))
+            except Exception:
+                continue
+            if res is None:
+                continue
+            sw.fields[names[0]], sw.fields[names[1]] = res["vadj"], res["vg_adj"]
+            n += 1
+            if path not in files:
+                files.append(path)
+            fn = getattr(vol, "field_names", None)
+            for nm in names:
+                if fn is not None and nm not in fn:
+                    fn.append(nm)
+        if not n:
+            return
+        for panel in app.panels:
+            vals = list(panel.field_combo["values"])
+            for nm in names:
+                if nm not in vals:
+                    vals.append(nm)
+            panel.field_combo["values"] = vals
+        self.notes.append(f"Fields VADJ (aspect-corrected velocity) and VG_ADJ (ground-relative, {method}) "
+                          f"added to {n} tracked sweep(s) in {len(files)} file(s).")
+        app._invalidate_render_cache(field_name=names[1])
+        app._schedule_refresh()
+
+    def _same_sweep_index(self, vol, seed_si, seed_el):
+        """The sweep of *vol* that counts as 'the same sweep' as the seed's: the same index when its elevation still matches
+        (within 0.3 deg), else the PPI sweep with the nearest fixed angle (within 0.5 deg), else None (skip this file)."""
+        sweeps = vol.sweeps
+        def el(i):
+            return float(getattr(sweeps[i], "fixed_angle", 0.0) or 0.0)
+        ppi = [i for i, sw in enumerate(sweeps) if getattr(sw, "scan_type", "ppi") != "rhi" and sw.fields]
+        if seed_si in ppi and abs(el(seed_si) - seed_el) <= 0.3:
+            return seed_si
+        near = sorted((abs(el(i) - seed_el), i) for i in ppi)
+        return near[0][1] if near and near[0][0] <= 0.5 else None
+
+    def _fill_volume(self, vol, path, anchor, tracked_si, field, v, half_x, half_y):
+        """(tracked_si None: no tilt of this volume is the tracked one, so every PPI tilt is searched, lowest first.)
+        Detect the tracked vortex on every other PPI tilt of one volume, so a time-height plot gets a whole column
+        without anyone tracking each tilt. The search box for a tilt is centered on the anchor detection moved by the
+        track velocity *v* (km/s east, north) to that tilt's time, plus the offset found on the previous tilt, so a
+        vortex that leans with height is followed up and down from the tracked tilt. A chain stops after max_misses
+        tilts in a row without a detection. Returns detection dicts marked column_fill."""
+        st = self.settings
+        kw = self._box_kwargs()
+        scale = float(st.get("follow_scale", 1.0) or 1.0)
+        max_miss = int(st.get("max_misses", 4))
+        tlim = float(st.get("maxtimediff", 600.0))
+        cand = []
+        for si, sw in enumerate(vol.sweeps):
+            if si == tracked_si or getattr(sw, "scan_type", "ppi") == "rhi" or not sw.fields:
+                continue
+            cand.append((float(getattr(sw, "fixed_angle", 0.0) or 0.0), sweep_time(sw, vol, 0), si, sw))
+        if tracked_si is None:                      # nothing matched the tracked sweep: work up from the lowest tilt
+            base_el = min((c[0] for c in cand), default=0.0)
+        else:
+            base_el = float(getattr(vol.sweeps[tracked_si], "fixed_angle", 0.0) or 0.0)
+        above = sorted([c for c in cand if c[0] >= base_el], key=lambda c: (c[0], c[1]))
+        below = sorted([c for c in cand if c[0] < base_el], key=lambda c: (-c[0], c[1]))
+        ref = (anchor["lat"], anchor["lon"])
+        out = []
+        for chain in (above, below):
+            off, miss = (0.0, 0.0), 0
+            for _el, t, si, sw in chain:
+                dt = t - float(anchor["time"])
+                if abs(dt) > tlim:
+                    continue
+                fld = field if field in sw.fields else self._pick_field(sw, None)
+                if fld is None:
+                    continue
+                plat, plon = xy_km_to_latlon(v[0] * dt + off[0], v[1] * dt + off[1], *ref)
+                cx, cy = latlon_to_xy_km(plat, plon, vol.latitude, vol.longitude)
+                grow = 1.0 + 0.25 * miss
+                hx, hy = half_x * scale * grow, half_y * scale * grow
+                box = (cx - hx, cx + hx, cy - hy, cy + hy)
+                det = detect_in_box(sw, fld, box, vol.latitude, vol.longitude, file_id=path, sweep_index=si, vol=vol, **kw)
+                if det is None:
+                    miss += 1
+                    if miss > max_miss:
+                        break
+                    continue
+                miss = 0
+                det["column_fill"] = True
+                out.append(det)
+                if self.swath is not None:
+                    self.swath.add(sw, fld, box, vol.latitude, vol.longitude, det=det)
+                dx, dy = latlon_to_xy_km(det["lat"], det["lon"], *ref)
+                off = (dx - v[0] * dt, dy - v[1] * dt)
+        return out
+
+    def _pseudo_anchor(self, fol, vol):
+        """Where the follower expects the vortex at the first PPI sweep of *vol*, as an anchor for _fill_volume; None when
+        that is further than maxtimediff from the last detection."""
+        times = [sweep_time(sw, vol, 0) for sw in vol.sweeps if getattr(sw, "scan_type", "ppi") != "rhi" and sw.fields]
+        if not times:
+            return None
+        t = min(times)
+        last = fol.hist[-1]
+        dt = t - float(last["time"])
+        if abs(dt) > fol.maxtimediff:
+            return None
+        v = fol.v if fol.predict else (0.0, 0.0)
+        ex, ey = fol._enu(last)
+        lat, lon = xy_km_to_latlon(ex + v[0] * dt, ey + v[1] * dt, *fol.ref)
+        return {"lat": lat, "lon": lon, "time": t}
+
+    def _man_fill(self, clicks):
+        """Fill the other tilts of every volume the manual clicks touch; returns the extra detections."""
+        app, st = self.app, self.settings
+        half = max(0.2, float(st.get("manual_half_km", 1.5) or 1.5))
+        extra, cache = [], (None, None)
+        for k, d in enumerate(clicks):
+            lo, hi = clicks[max(k - 1, 0)], clicks[min(k + 1, len(clicks) - 1)]
+            span = float(hi["time"]) - float(lo["time"])
+            v = (0.0, 0.0)
+            if abs(span) >= 20.0:
+                (x0, y0), (x1, y1) = (latlon_to_xy_km(q["lat"], q["lon"], d["lat"], d["lon"]) for q in (lo, hi))
+                v = ((x1 - x0) / span, (y1 - y0) / span)
+            path = d["file"]
+            try:
+                if cache[0] != path:
+                    cache = (path, app.volume if path == self._current_path() else app._load_fn(path))
+                extra.extend(self._fill_volume(cache[1], path, d, d["sweep"], d["field"], v, half, half))
+            except Exception as e:
+                self.notes.append(f"{os.path.basename(path)}: other tilts not filled ({e})")
+        return extra
+
     def _walk(self, sign, files, seed_fi, seed_vol, seed, seed_si, field, half_x, half_y):
         """Follow the seeded vortex forward (+1) or backward (-1) through the folder."""
         app, st = self.app, self.settings
@@ -456,6 +984,9 @@ class DetectTool:
                           scale=st["follow_scale"], max_misses=int(st["max_misses"]),
                           maxtimediff=st["maxtimediff"])
         kw = self._box_kwargs()
+        same = bool(st.get("same_sweep", 1))
+        fill = same and bool(st.get("fill_column", 1))
+        seed_el = float(getattr(seed_vol.sweeps[seed_si], "fixed_angle", 0.0) or 0.0)
         seed_vt = sweep_time(seed_vol.sweeps[seed_si], seed_vol, 0)
         seed_key = (seed_vt, seed_si)
         out = []
@@ -474,14 +1005,18 @@ class DetectTool:
             if path not in self._visited:
                 self._visited.append(path)
             sweeps = []
+            want = self._same_sweep_index(vol, seed_si, seed_el) if same else None
             for si, sw in enumerate(vol.sweeps):
                 if getattr(sw, "scan_type", "ppi") == "rhi":
+                    continue
+                if same and si != want:
                     continue
                 key = (sweep_time(sw, vol, 0), si)
                 if fi == seed_fi and ((sign > 0 and key <= seed_key) or (sign < 0 and key >= seed_key)):
                     continue
                 sweeps.append((key, si, sw))
             sweeps.sort(key=lambda x: x[0], reverse=(sign < 0))
+            got = False
             for key, si, sw in sweeps:
                 fld = field if field in sw.fields else self._pick_field(sw, None)
                 if fld is None:
@@ -489,23 +1024,35 @@ class DetectTool:
                 box = fol.box_for(key[0], vol.latitude, vol.longitude)
                 if box is None:
                     why = f"stopped: next sweep more than {st['maxtimediff']:.0f} s from the last detection"
-                    app.cursor_var.set("Cursor: —")
+                    app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
                     return out, why
+                self._sync_fit()
                 det = detect_in_box(sw, fld, box, vol.latitude, vol.longitude,
                                     file_id=path, sweep_index=si, vol=vol, **kw)
                 if det is not None:
+                    got = True
                     out.append(det)
                     fol.accept(det)
                     if self.swath is not None:
-                        self.swath.add(sw, fld, box, vol.latitude, vol.longitude)
+                        self.swath.add(sw, fld, box, vol.latitude, vol.longitude, det=det)
+                    if fill:
+                        out.extend(self._fill_volume(vol, path, det, si, fld, fol.v if fol.predict else (0.0, 0.0), half_x, half_y))
                 elif fol.miss():
                     why = f"stopped: lost the vortex ({int(st['max_misses'])}+ sweeps in a row with no detection)"
-                    app.cursor_var.set("Cursor: —")
+                    app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
                     return out, why
-        app.cursor_var.set("Cursor: —")
+            if fill and not got and fi != seed_fi:
+                # this volume has no tilt matching the tracked one (or the vortex was missed there): look for it on the
+                # other tilts around where the track says it should be
+                anc = self._pseudo_anchor(fol, vol)
+                if anc is not None:
+                    extra = self._fill_volume(vol, path, anc, None, field, fol.v if fol.predict else (0.0, 0.0), half_x, half_y)
+                    if extra:
+                        out.extend(extra)
+                        fol.accept(min(extra, key=lambda d: d["elevation"]))
+        app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
         return out, why
 
-    # ───────────────────────────────────────────── detection: this sweep (all couplets)
     def run_sweep(self):
         app, st = self.app, self.settings
         if app.volume is None:
@@ -523,6 +1070,7 @@ class DetectTool:
         try:
             app.cursor_var.set("Detecting vortices…")
             app.update_idletasks()
+            self._sync_fit()
             dets = detect_vortices(sw, field, app.volume.latitude, app.volume.longitude,
                                    maxdiam_m=st["maxdiam_m"], mindeltav=st["mindeltav"],
                                    extremapct=st["extremapct"], maxtors=int(st["maxtors"]),
@@ -534,7 +1082,7 @@ class DetectTool:
             messagebox.showerror("Vortex detection", f"Detection failed:\n\n{e}")
             return
         finally:
-            app.cursor_var.set("Cursor: —")
+            app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
         self.dets = dets
         self.track_ids = [0] * len(dets)
         self.tracks = []
@@ -543,7 +1091,6 @@ class DetectTool:
         self._redraw_all()
         self._show_results(f"sweep {si}  ({field})")
 
-    # ───────────────────────────────────────────── all vortices: detect + isolate + track over the folder
     def run_folder(self):
         app, st = self.app, self.settings
         files = list(getattr(app, "file_list", []) or [])
@@ -570,6 +1117,7 @@ class DetectTool:
                         field = self._pick_field(sw, pfield)
                         if field is None:
                             continue
+                        self._sync_fit()
                         dets += detect_vortices(
                             sw, field, vol.latitude, vol.longitude,
                             maxdiam_m=st["maxdiam_m"], mindeltav=st["mindeltav"],
@@ -585,8 +1133,9 @@ class DetectTool:
                                         st["maxlatdiff"], st["maxlondiff"], int(st["mindetects"]))
             for t in tracks:
                 track_vortices(dets, t, deltz=st["deltz"])
+            self._finalize_w21(dets)
         finally:
-            app.cursor_var.set("Cursor: —")
+            app.cursor_var.set("Hold Ctrl over the radar for the cursor readout")
         ids = [0] * len(dets)
         for k, t in enumerate(tracks, 1):
             for i in t:
@@ -596,8 +1145,10 @@ class DetectTool:
         self._redraw_all()
         self._show_results(f"folder ({len(files)} files)", errors)
 
-    # ───────────────────────────────────────────── overlay
     def clear(self):
+        self.manual_active = False
+        self._man_pend = None
+        self._man = []
         self.dets, self.track_ids, self.tracks, self.tracked = [], [], [], False
         self.user_box = None
         self._box_src = None
@@ -641,9 +1192,17 @@ class DetectTool:
         empty = {"trk_points": None, "trk_segments": None, "trk_seg_colors": None,
                  "trk_face": None, "trk_size": None}
         vol = self.app.volume
-        if vol is None or self.track_mode == "Off" or not self.dets:
+        pend = self._man_pend
+        if pend is not None and not (vol is not None and pend[0] == self._current_path() and pend[1] == int(self.app.sweep_index.get())):
+            pend = None
+        if vol is None or (not self.dets and pend is None) or (self.track_mode == "Off" and pend is None):
             return empty
         pos, face, size, segs, seg_cols = [], [], [], [], []
+        if pend is not None:                                   # first pick of a two-click frame
+            pos.append([pend[2], pend[3], 0.0]); face.append((0.0, 1.0, 1.0, 1.0)); size.append(11)
+        if self.track_mode == "Off":
+            return {"trk_points": np.array(pos, dtype="float32"), "trk_segments": None, "trk_seg_colors": None,
+                    "trk_face": face, "trk_size": np.array(size, dtype="float32")}
         groups = self.tracks if self.tracks else [[i for i, d in enumerate(self.dets)]]
         for k, idxs in enumerate(groups):
             col = _rgba(_COLORS[k % len(_COLORS)])
@@ -685,7 +1244,6 @@ class DetectTool:
             cv.draw(ov)
             ppi._vcanvas.update()
 
-    # ───────────────────────────────────────────── results
     @staticmethod
     def _hms(t):
         if not t:
@@ -693,6 +1251,12 @@ class DetectTool:
         return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%H:%M:%S")
 
     def _show_results(self, title, errors=None):
+        fs = sorted({str(d.get("field", "")) for d in self.dets if d.get("field")})
+        if fs:
+            title = f"{title}  [tracked on {', '.join(fs)}]"
+            pf = self._panel_field()
+            if pf and pf not in fs:
+                title += f"  (viewed field {pf} was not used; set 'Field to track on' in the settings)"
         if self._win is None or not self._win.winfo_exists():
             self._win = tk.Toplevel(self.app)
             self._win.title("Vortex detection")
@@ -706,9 +1270,15 @@ class DetectTool:
                           command=self.set_track_mode).pack(side="left")
             tk.Label(bar, text="Plot:").pack(side="left", padx=(14, 2))
             self._plot_var = tk.StringVar(value="Tracks")
-            tk.OptionMenu(bar, self._plot_var, "Tracks", "Wind swath",
+            tk.OptionMenu(bar, self._plot_var, "Tracks", "Wind swath", "Time-height", "Height profiles", *_DERIVED_PLOTS, "RMW / Vp / Vgmax",
+                          command=lambda *_: self._replot()).pack(side="left")
+            self._series_var = tk.StringVar(value="Longest track")
+            tk.OptionMenu(bar, self._series_var, "Longest track", "All tracks",
                           command=lambda *_: self._replot()).pack(side="left")
             tk.Button(bar, text="Save swath CSV…", command=self._save_swath).pack(side="left", padx=6)
+            tk.Button(bar, text="Time–height options…", command=self.th_options).pack(side="left", padx=6)
+            tk.Button(bar, text="Save time–height CSV…", command=self._save_th_csv).pack(side="left", padx=6)
+            tk.Button(bar, text="Save derived CSV…", command=self._save_derived_csv).pack(side="left", padx=6)
             tk.Button(bar, text="Export swath ASCII…", command=self._export_swath_ascii).pack(side="left", padx=6)
             tk.Button(bar, text="Export tormodel params…", command=self._export_tormodel).pack(side="left", padx=6)
             tk.Label(bar, text="Text readout:").pack(side="left", padx=(14, 2))
@@ -734,7 +1304,7 @@ class DetectTool:
         L.append("")
         L.append(f"{'vtx':>4} {'time':>8} {'sw':>3} {'elev':>5} {'az':>7} {'range_km':>9} "
                  f"{'dV':>6} {'diam_m':>7} {'azshear':>8} {'min':>7} {'max':>7}"
-                 + (f" {'spd':>5} {'dir':>5} {'incl':>5}" if self.tracked else ""))
+                 + (f" {'spd':>5} {'dir':>5} {'incl':>5} {'RMW_m':>6} {'AR':>5} {'corr':>5} {'dVadj':>6} {'Vgmax':>6}" if self.tracked else ""))
         for i, d in enumerate(self.dets):
             tid = self.track_ids[i] if i < len(self.track_ids) else 0
             mark = "*" if d.get("seed") else " "
@@ -746,7 +1316,9 @@ class DetectTool:
             if self.tracked:
                 inc = d.get("incl_deg", float("nan"))
                 row += (f" {d.get('trans_speed', 0):>5.1f} {d.get('trans_dir', 0):>5.0f} "
-                        f"{'--' if inc != inc else f'{inc:.1f}':>5}")
+                        f"{'--' if inc != inc else f'{inc:.1f}':>5}"
+                        f" {d.get('rmw_m', float('nan')):>6.0f} {d.get('ar', float('nan')):>5.1f} {d.get('w21_ar', float('nan')):>5.3f}"
+                        f" {d.get('dv_adj', float('nan')):>6.1f} {d.get('vgmax', float('nan')):>6.1f}")
             L.append(row)
         if self.tracked:
             L.append("")
@@ -776,7 +1348,7 @@ class DetectTool:
         self._text.delete("1.0", "end")
         self._text.insert("1.0", "\n".join(L))
         self._text.configure(state="disabled")
-        if self.swath_grid is None:
+        if self.swath_grid is None and self._plot_var.get() == "Wind swath":
             self._plot_var.set("Tracks")
         self._replot()
         self._apply_readout()
@@ -801,7 +1373,11 @@ class DetectTool:
     def _replot(self):
         self._resize_job = None
         try:
-            if self._plot_var.get() == "Wind swath" and self.swath_grid is not None:
+            if self._plot_var.get() in ("Time-height", "Height profiles", *_DERIVED_PLOTS) and self.dets:
+                self._plot_th()
+            elif self._plot_var.get() == "RMW / Vp / Vgmax" and self.dets and any("vgmax" in d for d in self.dets):
+                self._plot_series()
+            elif self._plot_var.get() == "Wind swath" and self.swath_grid is not None:
                 self._plot_swath()
             elif self.tracked and self.tracks:
                 self._plot_tracks()
@@ -844,11 +1420,13 @@ class DetectTool:
             ax.plot([p[0] for p in ox], [p[1] for p in ox], color="white", linewidth=0.9,
                     marker="^", markersize=3, markeredgecolor="black", markeredgewidth=0.4)
         cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.04)
-        cb.set_label("Smoothed Velocity Magnitude (m/s)", fontsize=9, **_FONT)
+        vg = self._swath_is_vgmax()
+        cb.set_label("Vgmax, aspect + motion corrected (m/s)" if vg else "Smoothed Velocity Magnitude (m/s)",
+                     fontsize=9, **_FONT)
         cb.ax.tick_params(labelsize=8.5)
         ax.set_xlabel("East of seed (km)", fontsize=9, **_FONT)
         ax.set_ylabel("North of seed (km)", fontsize=9, **_FONT)
-        ax.set_title(f"Maximum Velocity Magnitude Swath ({self.swath.n_sweeps} sweeps, "
+        ax.set_title(f"Maximum {'Vgmax' if vg else 'Velocity Magnitude'} Swath ({self.swath.n_sweeps} sweeps, "
                      f"{self.settings['swath_smooth_m']:.0f} m smoothing)", fontsize=10.5, **_FONT)
         for sp in ax.spines.values():
             sp.set_color("black")
@@ -870,7 +1448,7 @@ class DetectTool:
         win = tk.Toplevel(self._win)
         win.title("Export swath ASCII")
         win.transient(self._win)
-        rows = [("Sensor (sn)", meta.get("sensor", "Radar")), ("Product (pr)", "vmax"), ("Unit (un)", "m/s"),
+        rows = [("Sensor (sn)", meta.get("sensor", "Radar")), ("Product (pr)", "vgmax" if self._swath_is_vgmax() else "vmax"), ("Unit (un)", "m/s"),
                 ("Fill value (no data)", "0"),
                 ("Track start, unix s (UT)", f"{meta.get('unix', 0):.0f}"),
                 ("Origin height, m (ZG)", f"{meta.get('alt', 0.0):.2f}")]
@@ -896,9 +1474,12 @@ class DetectTool:
             if not path:
                 return
             swath_to_ascii(self.swath_grid, self.swath.ref, path, ut, zg, vars_[0].get().strip() or "Radar",
-                           vars_[1].get().strip() or "vmax", vars_[2].get().strip() or "m/s", fill,
+                           vars_[1].get().strip() or "vgmax", vars_[2].get().strip() or "m/s", fill,
                            south_first=(order.get() == "South to north"))
-            win.destroy()
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
 
         bf = tk.Frame(win)
         bf.grid(row=len(rows) + 1, column=0, columnspan=2, pady=8)
@@ -942,12 +1523,20 @@ class DetectTool:
             var = tk.StringVar(value=dflt)
             tk.Entry(win, textvariable=var, width=18).grid(row=i, column=1, padx=8, pady=3)
             v.append(var)
+        match_vg = tk.BooleanVar(value=True)
+        use_fit = tk.BooleanVar(value=True)
+        tk.Checkbutton(win, variable=use_fit, justify="left", anchor="w",
+                       text="Use the fitted RMW and the aspect-adjusted dV (Wurman 2021) for radius and max wind").grid(
+            row=len(rows) + 2, column=0, columnspan=2, sticky="w", padx=8, pady=3)
         vrfit_on = tk.BooleanVar(value=False)
         tk.Checkbutton(win, variable=vrfit_on, justify="left", anchor="w",
                        text="Fit the radial wind (maxrad, corerad, decayrad) to the radar velocities\n"
                             "(variational: one cost over the whole track; overrides the radial values above)").grid(
             row=len(rows), column=0, columnspan=2, sticky="w", padx=8, pady=3)
-        tk.Label(win, justify="left", text="Radius = half the couplet diameter; max tangential wind = half the couplet delta-V.\n"
+        tk.Checkbutton(win, variable=match_vg, justify="left", anchor="w",
+                       text="Make the model's peak wind equal the (smoothed) Vgmax: max tangential wind = Vgmax - track speed").grid(
+            row=len(rows) + 4, column=0, columnspan=2, sticky="w", padx=8, pady=3)
+        tk.Label(win, justify="left", text="Radius = fitted RMW (else half the couplet diameter); max tangential wind = half the (aspect-adjusted) delta-V.\n"
                  "Positions are azimuth / range from the seed radar, so a moving radar is handled.").grid(
             row=len(rows) + 1, column=0, columnspan=2, padx=8, pady=4)
 
@@ -961,7 +1550,8 @@ class DetectTool:
                     core_tan=float(v[4].get()), decay_tan=float(v[5].get()), radial_frac=float(v[6].get()),
                     core_rad=core_r, decay_rad=decay_r, min_spacing_s=float(v[8].get()),
                     smooth_s=float(v[9].get()), max_speed=float(v[10].get()),
-                    track_ids=self.track_ids, track=tid if tid else None)
+                    track_ids=self.track_ids, track=tid if tid else None,
+                    use_fit=bool(use_fit.get()), match_vgmax=bool(match_vg.get() and use_fit.get()))
             except (TM.TorError, ValueError) as e:
                 messagebox.showerror("tormodel parameters", str(e), parent=win)
                 return
@@ -998,11 +1588,16 @@ class DetectTool:
                                 f"{info['ny'] + 1} at {info['res']} m.\n{info['skipped']} detection(s) not used"
                                 f" ({info.get('dropped', 0)} removed as off-track or after a jump).\n"
                                 f"Fastest track motion: {info['raw_max_speed']:.0f} m/s raw -> {info['max_speed']:.0f} m/s "
-                                "after smoothing.", parent=win)
-            win.destroy()
+                                "after smoothing."
+                                + (f"\nMax wind matched to Vgmax on {info['vgmax_matched']} observations." if info.get("vgmax_matched") else ""),
+                                parent=win)
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
 
         bf = tk.Frame(win)
-        bf.grid(row=len(rows) + 2, column=0, columnspan=2, pady=8)
+        bf.grid(row=len(rows) + 5, column=0, columnspan=2, pady=8)
         tk.Button(bf, text="Export", command=go).pack(side="left", padx=4)
         tk.Button(bf, text="Cancel", command=win.destroy).pack(side="left", padx=4)
 
@@ -1011,9 +1606,10 @@ class DetectTool:
             messagebox.showinfo("Wind swath", "Run a box track first.")
             return
         path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")],
-                                            initialfile="velmag_swath.csv", title="Save swath grid")
+                                            initialfile="vgmax_swath.csv" if self._swath_is_vgmax() else "velmag_swath.csv", title="Save swath grid")
         if path:
-            swath_to_csv(self.swath_grid, self.swath.ref, path)
+            swath_to_csv(self.swath_grid, self.swath.ref, path,
+                         "Vgmax(m/s)" if self._swath_is_vgmax() else "VelMagMax(m/s)")
 
     def _apply_readout(self):
         """Plot fills the window; the text table sits under it when 'Shown' (or when there is no plot)."""
@@ -1074,6 +1670,312 @@ class DetectTool:
         fig.savefig(buf, format="png", facecolor="white")
         self._img = tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
         self._img_lbl.configure(image=self._img)
+
+    @staticmethod
+    def _rolling_median(t, y, win_s):
+        """Median of y over a centered time window (seconds); t sorted ascending. win_s <= 0 returns y unchanged."""
+        t, y = np.asarray(t, float), np.asarray(y, float)
+        if win_s <= 0 or t.size < 3:
+            return y
+        out = np.empty_like(y)
+        lo = np.searchsorted(t, t - 0.5 * win_s, "left")
+        hi = np.searchsorted(t, t + 0.5 * win_s, "right")
+        for i in range(t.size):
+            seg = y[lo[i]:hi[i]]
+            seg = seg[np.isfinite(seg)]
+            out[i] = np.median(seg) if seg.size else np.nan
+        return out
+
+    def _series_tracks(self):
+        """Tracks to draw: the longest one (default) or all of them."""
+        trs = [t for t in self.tracks if any("vgmax" in self.dets[i] for i in t)]
+        if not trs:
+            return []
+        if getattr(self, "_series_var", None) is not None and self._series_var.get() == "All tracks":
+            return trs
+        return [max(trs, key=len)]
+
+    def _plot_series(self):
+        """Vgmax / dV on top; RMW, Vp and the aspect factor (AR) below, against UTC time (the layout of Wurman et al. 2021
+        Fig. 2). Raw detections are faint dots; the lines are rolling medians over 'plot_smooth_s' seconds, so a single
+        bad scan or a jittery track speed does not make the curves jump. Stretches where AR < 4 are shaded 'Poorly Resolved'."""
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch
+        import matplotlib.dates as mdates
+        win = float(self.settings.get("plot_smooth_s", 60.0) or 0.0)
+        wpx, hpx = self._plot_px()
+        fig = Figure(figsize=(wpx / 100.0, hpx / 100.0), dpi=100)
+        fig.patch.set_facecolor("white")
+        FigureCanvasAgg(fig)
+        a1, a2 = fig.subplots(2, 1, sharex=True)
+        a3, a4 = a2.twinx(), a2.twinx()
+        a4.spines["right"].set_position(("outward", 56))
+        cols = {"vg": "#c62828", "dv": "#1565c0", "rmw": "#2e7d32", "vp": "#6a3d9a", "ar": "#757575"}
+        trs = self._series_tracks()
+        poor_done = False
+        for t in trs:
+            obs = sorted((self.dets[i] for i in t if "vgmax" in self.dets[i]), key=lambda o: o["time"])
+            if not obs:
+                continue
+            ts = np.array([o["time"] for o in obs], float)
+            tm = mdates.date2num([datetime.fromtimestamp(x, timezone.utc).replace(tzinfo=None) for x in ts])
+            ser = {k: np.array([o.get(k, np.nan) for o in obs], float) for k in ("vgmax", "dv_adj", "rmw_m", "vp", "ar")}
+            for ax, key, col, mk in ((a1, "vgmax", cols["vg"], "o"), (a1, "dv_adj", cols["dv"], "o"),
+                                     (a2, "rmw_m", cols["rmw"], "o"), (a3, "vp", cols["vp"], "o")):
+                ax.plot(tm, ser[key], ls="none", marker=mk, ms=2.2, color=col, alpha=0.28, mec="none")
+            sm = {k: self._rolling_median(ts, v, win) for k, v in ser.items()}
+            a1.plot(tm, sm["vgmax"], color=cols["vg"], lw=1.8)
+            a1.plot(tm, sm["dv_adj"], color=cols["dv"], lw=1.8, ls=(0, (5, 2)))
+            a2.plot(tm, sm["rmw_m"], color=cols["rmw"], lw=1.8)
+            a3.plot(tm, sm["vp"], color=cols["vp"], lw=1.6, ls=(0, (5, 2)))
+            try:       # the translation speed tormodel uses: speed of the 60 s smoothed track (same smoothing as the export)
+                import tormodel as _TM
+                la, lo = np.array([o["lat"] for o in obs], float), np.array([o["lon"] for o in obs], float)
+                px = (lo - lo[0]) * 111320.0 * math.cos(math.radians(float(la[0])))
+                py = (la - la[0]) * 110574.0
+                t0 = ts - ts[0]
+                if len(ts) >= 4:
+                    sx, sy = _TM._loess(t0, px, 60.0), _TM._loess(t0, py, 60.0)
+                    a3.plot(tm, np.hypot(np.gradient(sx, t0), np.gradient(sy, t0)), color="black", lw=1.0, ls=(0, (1, 2)))
+            except Exception:
+                pass
+            a4.plot(tm, sm["ar"], color=cols["ar"], lw=1.2, ls=":")
+            poor = sm["ar"] < 4.0          # AR = 2 RMW / beam width below 4: not Tier 1 (Wurman et al. 2021a)
+            for j in range(len(obs)):
+                if poor[j]:
+                    lo = tm[j] if j == 0 or not poor[j - 1] else 0.5 * (tm[j - 1] + tm[j])
+                    hi = tm[j] if j == len(obs) - 1 or not poor[j + 1] else 0.5 * (tm[j] + tm[j + 1])
+                    for ax in (a1, a2):
+                        ax.axvspan(lo, hi, color="#cfd8dc", alpha=0.45, lw=0)
+                    poor_done = True
+        a4.axhline(4.0, color=cols["ar"], lw=0.6, ls=(0, (2, 3)))
+        a4.set_ylim(0, None)
+        a1.set_ylim(bottom=0)
+        a2.set_ylim(bottom=0)
+        a3.set_ylim(bottom=0)
+        a1.set_ylabel("Velocity (m/s)", fontsize=9, **_FONT)
+        a2.set_ylabel("RMW (m)", fontsize=9, color=cols["rmw"], **_FONT)
+        a3.set_ylabel("Vp (m/s)", fontsize=9, color=cols["vp"], **_FONT)
+        a4.set_ylabel("AR = 2RMW / beam width", fontsize=9, color=cols["ar"], **_FONT)
+        a2.set_xlabel("Time (UTC)", fontsize=9, **_FONT)
+        a2.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
+        for ax in (a1, a2, a3, a4):
+            ax.tick_params(axis="both", direction="out", length=4, width=1.0, labelsize=8.5)
+            for lab in ax.get_xticklabels() + ax.get_yticklabels():
+                lab.set_fontfamily(_FONT["family"])
+                lab.set_fontweight("bold")
+        a1.tick_params(labelbottom=False)
+        for ax in (a1, a2):
+            ax.grid(True, color="#e0e0e0", lw=0.6)
+            ax.set_axisbelow(True)
+        fp = {"family": _FONT["family"], "weight": "bold", "size": 8}
+        h1 = [Line2D([], [], color=cols["vg"], lw=1.8, label="Vgmax"),
+              Line2D([], [], color=cols["dv"], lw=1.8, ls=(0, (5, 2)), label="dV (aspect-adjusted)")]
+        if poor_done:
+            h1.append(Patch(color="#cfd8dc", alpha=0.45, label="Poorly Resolved"))
+        a1.legend(handles=h1, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3, frameon=False, prop=fp)
+        a2.legend(handles=[Line2D([], [], color=cols["rmw"], lw=1.8, label="RMW"),
+                           Line2D([], [], color=cols["vp"], lw=1.6, ls=(0, (5, 2)), label="Vp"),
+                           Line2D([], [], color="black", lw=1.0, ls=(0, (1, 2)), label="Track speed (tormodel)"),
+                           Line2D([], [], color=cols["ar"], lw=1.0, ls=":", label="AR")],
+                  loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=4, frameon=False, prop=fp)
+        sm_txt = f"rolling median {win:.0f} s; dots = individual scans" if win > 0 else "individual scans"
+        a1.set_title(("All tracks" if len(trs) > 1 else "Longest track") + f" ({sm_txt})",
+                     fontsize=8, pad=24, color="#555555", **_FONT)
+        fig.subplots_adjust(left=0.08, right=0.84, top=0.88, bottom=0.17, hspace=0.10)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor="white")
+        self._img = tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
+        self._img_lbl.configure(image=self._img)
+
+    def _th_dets(self):
+        """Detections for the time-height plots: the longest track (or all tracks) when there are tracks, else all."""
+        if self.tracks:
+            sv = getattr(self, "_series_var", None)
+            if sv is not None and sv.get() == "All tracks":
+                idx = sorted({i for t in self.tracks for i in t})
+            else:
+                idx = list(max(self.tracks, key=len))
+            return [self.dets[i] for i in idx]
+        return list(self.dets)
+
+    def _th_table(self):
+        dets = self._th_dets()
+        first = min((float(d["time"]) for d in dets if "time" in d), default=None)
+        ref = None
+        if first is not None:
+            try:
+                ref = _th.parse_ref(self.th.get("ref", ""), first)
+            except ValueError as e:
+                messagebox.showerror("Time\u2013height plots", str(e), parent=self._win)
+                ref = _th.default_ref(first)
+        return _th.table(dets, ref_unix=ref, radar_agl_m=float(self.th.get("radar_agl_m", 0.0) or 0.0),
+                         min_diam_m=float(self.th.get("min_diam_m", 0.0) or 0.0))
+
+    def _plot_th(self):
+        wpx, hpx = self._plot_px()
+        which = self._plot_var.get()
+        if which in _DERIVED_NEEDS_DATA:
+            self._ensure_derived()
+        tab = self._th_table()
+        px = (wpx, hpx)
+        if which == "Height profiles":
+            fig = _th.fig_profiles(tab, px, self.th)
+        elif which == "Lean with height":
+            fig = _vd.fig_lean(tab, px, self.th)
+        elif which == "Size (diameter, RMW)":
+            fig = _th.fig_time_height(tab, px, self.th, which=("diam", "rmw"))
+        elif which == "Intensity by height band":
+            fig = _vd.fig_series(tab, px, self.th)
+        elif which == "Track map":
+            fig = _vd.fig_track(tab, px, self.th)
+        elif which == "Column summary":
+            fig = _vd.fig_column(tab, px, self.th)
+        elif which == "Wind profiles":
+            fig = _vd.fig_vt_profiles(self._th_dets(), self._der, tab, px, self.th)
+        elif which == "Cross-sections":
+            fig = _vd.fig_xsection(self._der, tab, px, self.th)
+        elif which == "Echo hole and dual-pol":
+            fig = _vd.fig_echo(tab, self._der, px, self.th)
+        elif which == "Vorticity methods":
+            fig = _vd.fig_methods(tab, px, self.th)
+        else:
+            fig = _th.fig_time_height(tab, px, self.th)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor="white")
+        self._img = tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
+        self._img_lbl.configure(image=self._img)
+
+    def _ensure_derived(self):
+        """Read the radar files again (once per set of detections and options) and annotate the detections with the wind-profile,
+        echo-hole and dual-pol values and the cross-sections. Results are cached."""
+        dets = self._th_dets()
+        o = self.th
+        key = (len(dets), min((d["time"] for d in dets), default=0), max((d["time"] for d in dets), default=0),
+               str(o.get("profile_rmax_m")), str(o.get("xs_field")), str(o.get("xs_halfwin_km")))
+        if self._der is not None and self._der_key == key:
+            return self._der
+        for d in dets:
+            d.pop("_derived_done", None)
+        win = self._win if (self._win is not None and self._win.winfo_exists()) else None
+        if win is not None:
+            win.configure(cursor="watch")
+            win.update_idletasks()
+        try:
+            cur = self._current_path()
+            load = lambda p: self.app.volume if p == cur else self.app._load_fn(p)
+            self._der = _vd.compute_derived(dets, load, o)
+        finally:
+            if win is not None:
+                win.configure(cursor="")
+        self._der_key = key
+        for n in self._der.notes[:3]:
+            print("vortex_derived:", n)
+        return self._der
+
+    def _save_derived_csv(self):
+        if not self.dets:
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+                                            initialfile="vortex_derived.csv", title="Save every detection with the derived values")
+        if path:
+            self._ensure_derived()
+            _vd.derived_csv(self._th_dets(), path)
+
+    def th_options(self):
+        """Dialog for the time-height plots: reference time, radar height, contour style and gaps, levels, periods."""
+        parent = self._win if (self._win is not None and self._win.winfo_exists()) else self.app
+        win = tk.Toplevel(parent)
+        win.title("Time\u2013height plot options")
+        win.transient(parent)
+        rows = [("Reference time (UTC HHMM, blank = automatic)", "ref"), ("Radar height above ground (m)", "radar_agl_m"),
+                ("Smallest couplet diameter to plot (m)", "min_diam_m"),
+                ("Contour style (Lines / Filled)", "style"), ("Longest time gap to contour across (min)", "max_gap_min"),
+                ("Largest height gap to contour across (m)", "max_dz_m"),
+                ("\u0394V contour levels (m/s, blank = automatic)", "levels_dv"),
+                ("Vorticity contour levels (1/s, blank = automatic)", "levels_avv"),
+                ("Height-profile period length (min)", "period_min"),
+                ("Height bands for the intensity plot (m edges, comma separated)", "bands"),
+                ("Column mean from the ground up to (m)", "column_top_m"),
+                ("Track map color (dv / vgmax / avv)", "track_color"),
+                ("Wind-profile radius limit (m, blank = 3 x RMW)", "profile_rmax_m"),
+                ("Cross-section field (blank = the tracked field)", "xs_field"),
+                ("Cross-section half width along the beam (km)", "xs_halfwin_km"),
+                ("Cross-section panels (volumes shown)", "xs_panels")]
+        vars_ = {}
+        for r, (lab, key) in enumerate(rows):
+            tk.Label(win, text=lab, anchor="w").grid(row=r, column=0, sticky="w", padx=8, pady=3)
+            v = tk.StringVar(value=str(self.th.get(key, "")))
+            vars_[key] = v
+            tk.Entry(win, textvariable=v, width=18).grid(row=r, column=1, padx=8, pady=3)
+        tk.Label(win, justify="left", fg="#555555",
+                 text="\u0394V = peak outbound minus inbound velocity across the couplet; vorticity = 2\u0394V / (distance between the\n"
+                      "peaks). One point per detection, at the beam-center height above the radar plus the radar height above\n"
+                      "ground. Use the box tracker so every elevation of every volume is a point.").grid(
+            row=len(rows), column=0, columnspan=2, padx=8, pady=4, sticky="w")
+
+        def apply():
+            try:
+                new = dict(self.th)
+                new["ref"] = vars_["ref"].get().strip()
+                if new["ref"]:
+                    _th.parse_ref(new["ref"], 0.0)
+                for k in ("radar_agl_m", "min_diam_m", "max_gap_min", "max_dz_m", "period_min"):
+                    new[k] = float(vars_[k].get())
+                if new["max_gap_min"] <= 0 or new["max_dz_m"] <= 0 or new["period_min"] <= 0:
+                    raise ValueError("gaps and the period length must be positive")
+                st = vars_["style"].get().strip().capitalize()
+                if st not in ("Lines", "Filled"):
+                    raise ValueError("contour style must be Lines or Filled")
+                new["style"] = st
+                for k in ("column_top_m", "xs_halfwin_km", "xs_panels"):
+                    new[k] = float(vars_[k].get())
+                    if new[k] <= 0:
+                        raise ValueError("the column height, cross-section width and panel count must be positive")
+                new["xs_panels"] = int(new["xs_panels"])
+                if vars_["track_color"].get().strip() not in ("dv", "vgmax", "avv"):
+                    raise ValueError("track map color must be dv, vgmax or avv")
+                for k in ("bands", "track_color", "xs_field"):
+                    new[k] = vars_[k].get().strip()
+                if vars_["profile_rmax_m"].get().strip():
+                    float(vars_["profile_rmax_m"].get())
+                new["profile_rmax_m"] = vars_["profile_rmax_m"].get().strip()
+                for k in ("levels_dv", "levels_avv"):
+                    _th.parse_levels(vars_[k].get())
+                    new[k] = vars_[k].get().strip()
+            except ValueError as e:
+                messagebox.showerror("Time\u2013height plot options", str(e), parent=win)
+                return
+            self.th = new
+            win.destroy()
+            if self._win is not None and self._win.winfo_exists():
+                self._replot()
+
+        bar = tk.Frame(win)
+        bar.grid(row=len(rows) + 1, column=0, columnspan=2, pady=6)
+        tk.Button(bar, text="Apply", command=apply).pack(side="left", padx=6)
+        tk.Button(bar, text="Cancel", command=win.destroy).pack(side="left", padx=6)
+
+    def show_time_height(self):
+        """Analysis menu: open the vortex window on the time-height plot of the current detections."""
+        if not self.dets:
+            messagebox.showinfo("Time\u2013height plots",
+                                "There are no vortex detections yet. Track a vortex through a folder first (Analysis > Vortex tracking: "
+                                "draw search box\u2026), then open this again.")
+            return
+        self._show_results("time\u2013height")
+        self._plot_var.set("Time-height")
+        self._replot()
+
+    def _save_th_csv(self):
+        if not self.dets:
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+                                            initialfile="couplet_time_height.csv", title="Save time\u2013height table")
+        if path:
+            _th.write_csv(self._th_table(), path)
 
     def _save_csv(self):
         if not self.dets:

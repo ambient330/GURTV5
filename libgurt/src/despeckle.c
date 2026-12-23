@@ -50,7 +50,7 @@ GURT_API int gurt_despeckle(float *data, int32_t nrays, int32_t ngates,
 
     for (size_t i = 0; i < n; i++) good[i] = !IS_BAD(data[i]);
 
-    /* minimum good neighbours per gate: ceil(frac * clipped-window-size-minus-self) */
+    /* minimum good neighbors per gate: ceil(frac * clipped-window-size-minus-self) */
     const double maxgood = (double)(2 * r + 1) * (2 * r + 1) - 1.0;
     const double frac = maxgood > 0 ? (double)min_good / maxgood : 0.0;
     for (int32_t i = 0; i < nrays; i++) {

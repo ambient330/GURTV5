@@ -4,7 +4,7 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""Iterative despeckle, a port of DREADER's `despeck_parm` (qualitycontrol.c).
+"""GURT-edit: Iterative despeckle, a port of DREADER's `despeck_parm` (qualitycontrol.c).
 
 Every good gate counts the good gates in the (2r+1) x (2r+1) window around it
 (ray x gate, itself excluded). If the count is below the minimum, the gate is

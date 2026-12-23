@@ -18,7 +18,6 @@ class DoradeFile:
             self._fh = open(filename, "rb")
 
         self.buf = self._fh.read()
-        #self.endian = endian
         self.endian = self._detect_endian()
 
         self.blocks = []
@@ -62,7 +61,6 @@ class DoradeFile:
                 offset = block["parameter_bias"]
                 bad_data = block["bad_data"]
                 
-                #print(bad_data)
                 self.params[name] = block
 
             if block_id == b"RYIB":
@@ -77,11 +75,20 @@ class DoradeFile:
                 }
                 self.rays.append(current_ray)
 
+            elif block_id == b"ASIB":
+                # platform navigation for this ray (moving radars): kept so the motion can be removed per ray.
+                # The block must be named "block": the loop advances by block["nbytes"].
+                block = _unpack_from_buf(buf, pos, ASIB_BLOCK, self.endian)
+                self.blocks.append((block_id, block))
+                if self.rays:
+                    self.rays[-1]["asib"] = {k: float(block[k]) for k in (
+                        "ew_velocity", "ns_velocity", "vert_velocity", "heading", "rotation_angle", "tilt",
+                        "latitude", "longitude")}
+
             elif block_id == b"RADD":
                 block = _unpack_from_buf(buf, pos, RADD_BLOCK, self.endian)
                 self.instrument_name = block["radar_name"].decode(errors="ignore").strip("\x00").strip()
                 self.compression = block["data_compress"]
-                #print(self.compression)
                 self.lat = block["radar_latitude"]
                 self.lon = block["radar_longitude"]
                 self.alt = block["radar_altitude"] * 1000 # this is in km
@@ -96,9 +103,6 @@ class DoradeFile:
                 self._radd_prt3 = block["prt3"]
                 self._radd_prt4 = block["prt4"]
                 self._radd_prt5 = block["prt5"]
-                #print(alt)
-                #site_name = block[""]
-                #print(lat, lon, alt)
 
             elif block_id == b"RDAT":
                 block = _unpack_from_buf(buf, pos, RDAT_BLOCK, self.endian)
@@ -144,7 +148,6 @@ class DoradeFile:
             elif block_id == b"SSWB":
                 block = _unpack_from_buf(buf, pos, SSWB_BLOCK, self.endian)
                 volume_time = datetime.datetime.fromtimestamp(block["volume_time_stamp"], tz=datetime.timezone.utc).replace(tzinfo=None)
-                #radar_name = block["radar_name"]
                 self.sweep_start_time = datetime.datetime.fromtimestamp(block["start_time"], tz=datetime.timezone.utc).replace(tzinfo=None)
                 self.sweep_stop_time = datetime.datetime.fromtimestamp(block["stop_time"], tz=datetime.timezone.utc).replace(tzinfo=None)
 
@@ -175,7 +178,6 @@ class DoradeFile:
                 azimuth = block["azimuth"]
                 elevation = block["elevation"]
                 ray_status = _ray_status(block["ray_status"])
-                #print(ray_status)
 
                 self.rays.append({"azimuth": block["azimuth"], "elevation": block["elevation"], "status": block["ray_status"]})
 
@@ -216,6 +218,8 @@ class DoradeFile:
                 self.blocks.append((block_id, block))
 
             nbytes = block["nbytes"]
+            if nbytes <= 0:            # corrupt block length: stop instead of looping forever
+                break
             pos += nbytes
 
     def get_param(self, name):
@@ -407,7 +411,6 @@ SINT4 = "i"
 
 # below claude did the block organizing, saved me a lot of time
 
-# ── SSWB  (196 bytes) ────────────────────────────────────────────────────────
 SSWB_BLOCK = (
     ("id",                   "4s"),
     ("nbytes",               SINT4),
@@ -459,14 +462,12 @@ SSWB_BLOCK = (
     ("key_table_7_type",     SINT4),
 )
 
-# ── COMM  (508 bytes) ────────────────────────────────────────────────────────
 COMM_BLOCK = (
     ("id",      "4s"),
     ("nbytes",  SINT4),
     ("comment", "500s"),
 )
 
-# ── VOLD  (72 bytes) ─────────────────────────────────────────────────────────
 VOLD_BLOCK = (
     ("id",                "4s"),
     ("nbytes",            SINT4),
@@ -488,7 +489,6 @@ VOLD_BLOCK = (
     ("number_sensor_des", SINT2),
 )
 
-# ── RADD  (300 bytes) ────────────────────────────────────────────────────────
 RADD_BLOCK = (
     ("id",                    "4s"),
     ("nbytes",                SINT4),
@@ -531,7 +531,6 @@ RADD_BLOCK = (
     ("prt5",                  REAL4),
 )
 
-# ── CFAC  (72 bytes) ─────────────────────────────────────────────────────────
 CFAC_BLOCK = (
     ("id",                "4s"),
     ("nbytes",            SINT4),
@@ -606,7 +605,6 @@ PARM_BLOCK_216 = (
     ("eff_unamb_vel",         REAL4),
 )
 
-# ── CELV  (6012 bytes) ───────────────────────────────────────────────────────
 CELV_BLOCK = (
     ("id",           "4s"),
     ("nbytes",       SINT4),
@@ -614,7 +612,6 @@ CELV_BLOCK = (
     ("dist_cells",   "6000s"),  # fl32[1500] — parse separately
 )
 
-# ── CSFD  (64 bytes) ─────────────────────────────────────────────────────────
 CSFD_BLOCK = (
     ("id",            "4s"),
     ("nbytes",        SINT4),
@@ -624,7 +621,6 @@ CSFD_BLOCK = (
     ("num_cells",     "16s"),   # si16[8]
 )
 
-# ── SWIB  (40 bytes) ─────────────────────────────────────────────────────────
 SWIB_BLOCK = (
     ("id",          "4s"),
     ("nbytes",      SINT4),
@@ -637,7 +633,6 @@ SWIB_BLOCK = (
     ("filter_flag", SINT4),
 )
 
-# ── ASIB  (80 bytes) ─────────────────────────────────────────────────────────
 ASIB_BLOCK = (
     ("id",              "4s"),
     ("nbytes",          SINT4),
@@ -661,7 +656,6 @@ ASIB_BLOCK = (
     ("pitch_change",    REAL4),
 )
 
-# ── RYIB  (44 bytes) ─────────────────────────────────────────────────────────
 RYIB_BLOCK = (
     ("id",             "4s"),
     ("nbytes",         SINT4),
@@ -678,14 +672,12 @@ RYIB_BLOCK = (
     ("ray_status",     SINT4),
 )
 
-# ── RDAT  (16 bytes header; field data follows) ──────────────────────────────
 RDAT_BLOCK = (
     ("id",         "4s"),
     ("nbytes",     SINT4),
     ("pdata_name", "8s"),
 )
 
-# ── QDAT  (56 bytes header; field data follows) ──────────────────────────────
 QDAT_BLOCK = (
     ("id",              "4s"),
     ("nbytes",          SINT4),
@@ -697,7 +689,6 @@ QDAT_BLOCK = (
     ("criteria_value",  "16s"),  # fl32[4]
 )
 
-# ── XSTF  (24 bytes) ─────────────────────────────────────────────────────────
 XSTF_BLOCK = (
     ("id",                  "4s"),
     ("nbytes",              SINT4),
@@ -707,13 +698,11 @@ XSTF_BLOCK = (
     ("transition_flag",     SINT4),
 )
 
-# ── NULL  (8 bytes) ──────────────────────────────────────────────────────────
 NULL_BLOCK = (
     ("id",     "4s"),
     ("nbytes", SINT4),
 )
 
-# ── RKTB  (28 bytes header) ──────────────────────────────────────────────────
 RKTB_BLOCK = (
     ("id",                  "4s"),
     ("nbytes",              SINT4),
@@ -724,14 +713,12 @@ RKTB_BLOCK = (
     ("num_rays",            SINT4),
 )
 
-# ── rot_table_entry  (12 bytes, repeated num_rays times after RKTB) ──────────
 ROT_TABLE_ENTRY = (
     ("rotation_angle", REAL4),
     ("offset",         SINT4),
     ("size",           SINT4),
 )
 
-# ── FRAD  (52 bytes) ─────────────────────────────────────────────────────────
 FRAD_BLOCK = (
     ("id",                "4s"),
     ("nbytes",            SINT4),
@@ -749,7 +736,6 @@ FRAD_BLOCK = (
     ("last_rec_gate",     SINT2),
 )
 
-# ── FRIB  (264 bytes) ────────────────────────────────────────────────────────
 FRIB_BLOCK = (
     ("id",                      "4s"),
     ("nbytes",                  SINT4),
@@ -786,7 +772,6 @@ FRIB_BLOCK = (
     ("file_name",               "80s"),
 )
 
-# ── LIDR  (148 bytes) ────────────────────────────────────────────────────────
 LIDR_BLOCK = (
     ("id",                "4s"),
     ("nbytes",            SINT4),
@@ -820,7 +805,6 @@ LIDR_BLOCK = (
     ("wavelength",        "40s"),  # fl32[10]
 )
 
-# ── FLIB  (748 bytes) ────────────────────────────────────────────────────────
 FLIB_BLOCK = (
     ("id",                  "4s"),
     ("nbytes",              SINT4),
@@ -853,7 +837,6 @@ FLIB_BLOCK = (
     ("temp_names",          "120s"),  # char[10][12]
 )
 
-# ── SITU  (4108 bytes) ───────────────────────────────────────────────────────
 SITU_BLOCK = (
     ("id",            "4s"),
     ("nbytes",        SINT4),
@@ -861,7 +844,6 @@ SITU_BLOCK = (
     ("params",        "4096s"),  # insitu_parameter_t[256]: name[8]+units[8] each
 )
 
-# ── ISIT  (16 bytes) ─────────────────────────────────────────────────────────
 ISIT_BLOCK = (
     ("id",         "4s"),
     ("nbytes",     SINT4),
@@ -871,13 +853,11 @@ ISIT_BLOCK = (
     ("seconds",    SINT2),
 )
 
-# ── INDF  (8 bytes) ──────────────────────────────────────────────────────────
 INDF_BLOCK = (
     ("id",     "4s"),
     ("nbytes", SINT4),
 )
 
-# ── MINI  (4112 bytes) ───────────────────────────────────────────────────────
 MINI_BLOCK = (
     ("id",           "4s"),
     ("nbytes",       SINT4),
@@ -894,7 +874,6 @@ MINI_BLOCK = (
     ("x_axis_pos",   "512s"),   # fl32[128]
 )
 
-# ── NDDS  (16 bytes) ─────────────────────────────────────────────────────────
 NDDS_BLOCK = (
     ("id",             "4s"),
     ("nbytes",         SINT4),
@@ -904,13 +883,11 @@ NDDS_BLOCK = (
     ("kalman_flag",    SINT2),
 )
 
-# ── TIME  (8 bytes) ──────────────────────────────────────────────────────────
 TIME_BLOCK = (
     ("id",     "4s"),
     ("nbytes", SINT4),
 )
 
-# ── WAVE  (364 bytes) ────────────────────────────────────────────────────────
 WAVE_BLOCK = (
     ("id",              "4s"),
     ("nbytes",          SINT4),
@@ -933,7 +910,6 @@ WAVE_BLOCK = (
 )
 
 
-# ── Helper: build a struct format string from a block definition ──────────────
 def _block_fmt(block, big_endian=True):
     endian = ">" if big_endian else "<"
     return endian + "".join(fmt for _, fmt in block)
@@ -951,7 +927,6 @@ def unpack_block(block_def, data, big_endian=True):
     return dict(zip((name for name, _ in block_def), values))
 
 
-# ── Block-ID → definition map ────────────────────────────────────────────────
 BLOCK_MAP = {
     b"COMM": COMM_BLOCK,
     b"SSWB": SSWB_BLOCK,

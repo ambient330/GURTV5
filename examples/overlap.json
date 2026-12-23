@@ -1,0 +1,9 @@
+{
+  "gurt_recipe": 1,
+  "input":  {"glob": "*", "recursive": false},
+  "steps": [
+    {"op": "overlap", "mode": "first",
+     "note": "A sweep that turns more than 360 degrees has rays lying over the first ones. first keeps the first 360 degrees; last keeps the last 360; split keeps the first 360 and moves the surplus rays into a sweep of their own so nothing is lost. margin_deg lets a sweep overshoot a little before anything is cut."}
+  ],
+  "output": {"format": "cfradial"}
+}

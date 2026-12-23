@@ -1,6 +1,6 @@
 # Example recipes
 
-Four recipes to copy and edit. They all do the same kind of job: take a folder of radar files, clean the
+Six recipes to copy and edit. They all do the same kind of job: take a folder of radar files, clean the
 velocity, write the result. The full reference for every step is in `../RECIPES.md`.
 
 Run one like this (from the GURT folder):
@@ -33,6 +33,14 @@ mop up. If your scans are a single sweep, set `reference` to `none`.
 **velmag_swath_prep.json** cleans velocity, makes the smoothed |V| field `VMAG` (200 m boxcar) and drops the raw
 velocity so the files are small. VMAG is what the wind swath is built from.
 
+**flip_sign.json** flips the sign of a velocity field that is already dealiased but has the wrong sign (an
+`VE-edit` from an earlier pass, say). It is one `scale` step with `scale: -1`, written as CfRadial. Change `field`
+to your velocity field's name, and add more `scale` steps if other velocity-derived fields need flipping too.
+The original field stays in the output next to the flipped one.
+
+**vortex_adjust_dorade.json** adds `VADJ` and `VG_ADJ` around a tracked vortex (it reads the detections CSV you
+save from the GURT tracker, so set `track` to that file) and writes DORADE sweepfiles.
+
 ## Changing a recipe
 
 Field names are the thing you will change most. Check what your files hold first. `ncdump -h file.nc`
@@ -53,6 +61,7 @@ A few settings that come up:
   one, give `"nyquist": 26.3` (your value) in the step.
 * `gatefilter`: `condition` can be `<` `<=` `>` `>=` `==` `!=` `between` `outside` or `nan`. `between` and
   `outside` use `value` and `value2`.
+* `fill_nan`: fills holes from the gates around them, in 2-D. `radius` 1 is a 3x3 box and it needs 2 good neighbors (`min_neighbors`), which is what the Gap Fill brush does. One pass only fills holes that touch good data; use `n_passes` 3 or more to grow into bigger holes. It fills every empty gate it can, including ones that were empty in the raw data, so run it after gate filtering unless that is what you want.
 * `unfold`: `thresh` is a fraction of the Nyquist. 0.8 is a fairly strict test.
 
 ## Folders of one-sweep files
@@ -78,3 +87,28 @@ Recipe > Save recipe, then run it from the command line on the whole folder.
 * GURT uses the C code (libgurt) if it is built, and the Python code if it is not. Results are the same, the
   Python is just slower. `GURT_NO_NATIVE=1` forces Python if you ever want to compare.
 * Exit status is 1 if any file failed, so a shell script can tell.
+
+**pipeline/** chains two recipes: `stage1_clean.json` (copy, gate filter, despeckle, deglitch, CfRadial out) and
+`stage2_adjust.json` (`vortex_adjust` on the cleaned field, DORADE out). `pipeline.json` lists them in order. Put your
+`vortex_detections.csv` next to them (or edit the `track` path), then:
+
+```
+python gurt_cli.py pipeline examples/pipeline/pipeline.json /data/in -o /data/out
+```
+
+`oban_vel.json` runs the `oban` op (two-pass Barnes of VEL, window around a vortex):
+
+```
+python gurt_cli.py run examples/oban_vel.json /data/in -o /data/out
+```
+
+**kdp.json** computes specific differential phase (KDP, deg/km) from PHIDP and RHOHV with the Wang and Chandrasekar (2009) adaptive spline; wrapped phase is fine.
+
+**attenuation.json** estimates KDP and corrects ZH and ZDR for rain attenuation (self-consistent method of Park et al. 2005; X band coefficients).
+
+**overlap.json** trims a sweep that turned more than 360 degrees (ray doubling) to one rotation; set mode to last or split to keep the other rays.
+
+**azjitter.json** finds and removes the azimuth jiggle between clockwise and counter-clockwise sweeps (give `shift` to apply a known value; `mode` rays for single sweeps).
+
+- `qc.json`: one-step automatic quality control (RHOHV / SQI / SNR thresholds, despeckle) with a report in the log.
+- `clutter_smart.json`: ground-clutter removal that keeps weather on the zero isodop; writes `*_F` fields.

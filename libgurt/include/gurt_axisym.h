@@ -8,7 +8,7 @@
 /*
  * Axisymmetric analysis and patch dynamics (DREADER extractor "axisymmetric" and "patch"
  * modes), full GURT build only. Velocity is a double array [nrays][ngates], NaN = missing;
- * az_deg per ray (compass, any range), rng_km per gate; the vortex centre xc, yc is in km,
+ * az_deg per ray (compass, any range), rng_km per gate; the vortex center xc, yc is in km,
  * x east, y north of the radar.
  */
 #ifndef GURT_AXISYM_H
@@ -26,7 +26,7 @@ GURT_API double gurt_annulus_width(const double *az_deg, int32_t nrays, const do
                                    int32_t ngates, double center_range_km);
 
 /* Axisymmetric mode. Rings of width delta_km stepped by delta_km/2; in each ring a least-squares
- * fit of VD = Vr cos(phi - az) + Vt sin(phi - az) (phi = bearing centre -> gate) gives the mean
+ * fit of VD = Vr cos(phi - az) + Vt sin(phi - az) (phi = bearing center -> gate) gives the mean
  * radial and tangential wind. VD is velocity / cos(elev), minus the vortex translation (u, v)
  * m/s along each beam when has_trans. Rings with fewer than min_samples gates, or an
  * ill-conditioned fit, are skipped; stops when the sample count collapses (edge of the data).

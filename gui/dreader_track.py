@@ -4,7 +4,7 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""DREADER circulation detection, isolation and tracking for GURT.
+"""GURT-view: DREADER circulation detection, isolation and tracking for GURT.
 
 Ported from the DREADER C source (extractor modes -detect, -isolate, -track:
 `detect_center`, `isolate_center`, `track_center` in algorithms.c, with
@@ -49,7 +49,6 @@ MAXTRAN = 25.0                   # m/s; faster "translation" is discarded
 MAX_PASSES = 5000
 
 
-# ───────────────────────────────────────────────────────────── geometry helpers
 def _wrap180(a):
     return (np.asarray(a, float) + 180.0) % 360.0 - 180.0
 
@@ -150,7 +149,6 @@ def _nearest(arr, x):
     return int(np.argmin(np.abs(np.asarray(arr) - x)))
 
 
-# ───────────────────────────────────────────────────────────── detection
 def _best_pair(vel, U, rng, skip, maxdiam):
     """Largest |dV| over (ray+k, ray-k) pairs (k=0: ray and ray-1) with chord <= maxdiam.
     Returns best_dv, best_k, best_chord arrays shaped (nr, ng-1)."""
@@ -317,7 +315,6 @@ def _make_detection(az, el, rng, vel, ray_time, radar, bw, ray, gate, rc, gc,
     }
 
 
-# ───────────────────────────────────────────────────────────── isolation
 def isolate(dets, maxtimediff, maxelevdiff, maxlatdiff, maxlondiff, mindetects=0):
     """Assign a circulation id (1..N) to each detection, 0 = rejected.
 
@@ -365,7 +362,6 @@ def isolate(dets, maxtimediff, maxelevdiff, maxlatdiff, maxlondiff, mindetects=0
     return tor
 
 
-# ───────────────────────────────────────────────────────────── tracking
 def track(dets, deltz=0.0):
     """Translation and tilt for ONE isolated circulation (list of its detections,
     time ordered).  Fills trans_speed/dir and vert_diff ... corr_orient in place."""
@@ -455,7 +451,6 @@ def run_pipeline(dets, p):
     return tracks
 
 
-# ───────────────────────────────────────────────────────────── CSV
 CSV_COLS = [
     ("Track", "track", "{:d}"), ("File", "file_name", "{}"), ("Sweep", "sweep", "{:d}"),
     ("UnixEpochTime(s)", "time", "{:.3f}"),

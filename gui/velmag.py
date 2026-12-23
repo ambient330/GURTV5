@@ -4,7 +4,7 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""Smoothed velocity magnitude (|V| averaged over a window of a given length).
+"""GURT-edit: Smoothed velocity magnitude (|V| averaged over a window of a given length).
 
 Self-contained (numpy only) so it ships in every build, independent of the
 vortex-detection modules that also use these helpers.

@@ -974,7 +974,6 @@ def read_nexrad_level2(path, RadarVolume, SweepData):
                 target_angle = float(np.median(elevation))
             sw.fixed_angle = target_angle
 
-            #sw.fixed_angle = float(reader.get_target_angles([i])[0])
             sw.ranges = ranges
 
             scan_time, _ = reader.get_times([i])
@@ -1141,12 +1140,47 @@ def _bits_to_code(msg, moment):
         raise TypeError("Unsupported msg type %s", msg["header"]["type"])
 
 
+def _split_bz2_blocks(cbuf, start):
+    """Offsets of the bz2 blocks of an Archive II file: each block is a 4-byte
+    big-endian control word (block length, negative on the last one) followed
+    by that many bytes of bz2 data. Returns [(offset, length), ...] or None if
+    the layout does not check out (the caller then decompresses sequentially)."""
+    blocks = []
+    pos = start
+    n = len(cbuf)
+    while pos + 4 <= n:
+        ln = abs(struct.unpack_from(">i", cbuf, pos)[0])
+        if ln == 0:
+            break
+        if pos + 4 + ln > n or cbuf[pos + 4:pos + 7] != b"BZh":
+            return None
+        blocks.append((pos + 4, ln))
+        pos += 4 + ln
+    return blocks or None
+
+
 def _decompress_records(file_handler):
     """
     Decompressed the records from an BZ2 compressed Archive 2 file.
+
+    The ~80-120 bz2 blocks of a volume are independent, so they are
+    decompressed on a thread pool (bz2 releases the GIL); files whose block
+    layout does not check out use the sequential path below.
     """
     file_handler.seek(0)
     cbuf = file_handler.read()  # read all data from the file
+    start = _structure_size(VOLUME_HEADER)
+    blocks = _split_bz2_blocks(cbuf, start)
+    if blocks and len(blocks) > 1:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            import os as _os
+            mv = memoryview(cbuf)
+            with ThreadPoolExecutor(max_workers=min(8, _os.cpu_count() or 2)) as ex:
+                parts = list(ex.map(lambda b: bz2.decompress(mv[b[0]:b[0] + b[1]]), blocks))
+            return bytearray(b"".join(parts))[COMPRESSION_RECORD_SIZE:]
+        except (OSError, ValueError, EOFError):
+            pass                       # fall through to the sequential path
     decompressor = bz2.BZ2Decompressor()
     skip = _structure_size(VOLUME_HEADER) + CONTROL_WORD_SIZE
     buf = bytearray(decompressor.decompress(cbuf[skip:]))
@@ -1201,8 +1235,12 @@ def _get_msg31_from_buf(buf, pos, dic):
     new_pos = pos + msg_header_size + msg_size
     mbuf = buf[pos + msg_header_size : new_pos]
     msg_31_header = _unpack_from_buf(mbuf, 0, MSG_31)
+    # Only the first block_count pointers are pointers: with fewer than 10
+    # blocks the remaining slots already hold the first data block (b"RVOL"...).
+    nblk = msg_31_header.get("block_count", 10) or 10
     block_pointers = [
-        v for k, v in msg_31_header.items() if k.startswith("block_pointer") and v > 0
+        msg_31_header["block_pointer_%d" % i] for i in range(1, min(int(nblk), 10) + 1)
+        if 0 < msg_31_header["block_pointer_%d" % i] < len(mbuf)
     ]
     for block_pointer in block_pointers:
         block_name, block_dic = _get_msg31_data_block(mbuf, block_pointer)
@@ -1498,22 +1536,34 @@ def _decode_vcp_elevation_supplemental_data(raw_value):
     }
 
 
+_STRUCT_CACHE = {}
+
+
+def _compiled(structure):
+    """(struct.Struct, field names) for a structure table, compiled once."""
+    c = _STRUCT_CACHE.get(id(structure))
+    if c is None or c[2] is not structure:
+        c = (struct.Struct(">" + "".join([i[1] for i in structure])),  # NEXRAD is big-endian
+             tuple(i[0] for i in structure), structure)
+        _STRUCT_CACHE[id(structure)] = c
+    return c
+
+
 def _structure_size(structure):
     """Find the size of a structure in bytes."""
-    return struct.calcsize(">" + "".join([i[1] for i in structure]))
+    return _compiled(structure)[0].size
 
 
 def _unpack_from_buf(buf, pos, structure):
     """Unpack a structure from a buffer."""
-    size = _structure_size(structure)
-    return _unpack_structure(buf[pos : pos + size], structure)
+    st, names, _ = _compiled(structure)
+    return dict(zip(names, st.unpack_from(buf, pos)))
 
 
 def _unpack_structure(string, structure):
     """Unpack a structure from a string."""
-    fmt = ">" + "".join([i[1] for i in structure])  # NEXRAD is big-endian
-    lst = struct.unpack(fmt, string)
-    return dict(zip([i[0] for i in structure], lst))
+    st, names, _ = _compiled(structure)
+    return dict(zip(names, st.unpack(string)))
 
 
 # NEXRAD Level II file structures and sizes
@@ -1645,7 +1695,6 @@ MSG_5 = (
     ("pulse_width", CODE1),  # 2: short, 4: long
     ("vcp_sequencing", INT2),  # SAILS/MRLE cut-count sequencing info
     ("vcp_supplemental_data", INT2),  # SAILS/MRLE/MPDA bitfield, see
-    # _decode_vcp_supplemental_data()
     ("spare", "6s"),
 )
 
@@ -1675,7 +1724,6 @@ MSG_5_ELEV = (
     ("dop_prf_num_3", INT2),
     ("dop_prf_pulse_count_3", INT2),
     ("supplemental_data", INT2),  # SAILS/MRLE/MPDA/base-tilt bitfield, see
-    # _decode_vcp_elevation_supplemental_data()
 )
 
 # Table XVII-B Data Block (Descriptor of Generic Data Moment Type)

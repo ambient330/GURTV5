@@ -44,7 +44,6 @@ import bz2
 import gzip
 import os
 
-# ── Magic signatures ─────────────────────────────────────────────────────────
 
 _MDV_SIGNATURE   = b"\x00\x00\x03\xf8\x00\x007>\x00\x00\x00\x01"
 _HDF5_SIGNATURE  = b"\x89HDF\r\n\x1a\n"
@@ -109,7 +108,30 @@ def _classify_bytes(begin: bytes) -> str:
     if begin[0:4] in (b"RADF", b"ARFD"):
         return "UKMO"
 
+    # CINRAD last: its phased-array / legacy markers are short and generic.
+    if _is_cinrad_signature(begin):
+        return "CINRAD"
+
     return "UNKNOWN"
+
+
+def _is_cinrad_signature(begin: bytes) -> bool:
+    """CINRAD signatures (after CINRAD's own ``read_auto``): RSTM Standard Data magic,
+    the phased-array 2-byte marker, or legacy files with the literal ``CINRAD`` text /
+    flag bytes at fixed offsets. Confirmed structurally by readers.is_cinrad_any()."""
+    if len(begin) < 4:
+        return False
+    if begin[0:4] == b"RSTM":
+        return True
+    if begin[0:2] == b"\x01\x00":
+        return True
+    if len(begin) >= 16 and begin[14:16] == b"\x01\x00":
+        return True
+    if len(begin) >= 106 and begin[100:106] == b"CINRAD":
+        return True
+    if len(begin) >= 122 and begin[116:122] == b"CINRAD":
+        return True
+    return False
 
 
 def detect_filetype(filename: str) -> str:

@@ -1,0 +1,4 @@
+{
+  "gurt_pipeline": 1,
+  "stages": ["stage1_clean.json", {"recipe": "stage2_adjust.json", "name": "adjust"}]
+}

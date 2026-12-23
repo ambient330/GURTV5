@@ -1,0 +1,15 @@
+Product: DEFAULT
+Units:   u
+Step:    10
+Scale:   1
+Offset:  0
+
+;		  V   R   G   B
+Color:  -50 120   5 165
+Color:  -42  41  14 148
+Color:-37.5 113 143 254
+Color:  -25   1 113   0 208 228 208
+Color:    0 237 228 176
+Color: 12.5 222 159  29 136  88  63
+Color: 37.5 159   0   0 242  69  90
+Color:   50 242  69  90

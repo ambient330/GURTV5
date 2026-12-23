@@ -112,3 +112,150 @@ GURT_API int gurt_unfold(float *data, int32_t nrays, int32_t ngates,
     if (n_unfolded) *n_unfolded = changed;
     return GURT_OK;
 }
+
+
+/* ------------------------------------------------------------ gurt_unfold_ex
+ * edit/unfold.py's _unfold_core (float32 arithmetic throughout, as there). */
+static float med32(const float *v, int n, float *tmp)
+{
+    for (int i = 0; i < n; i++) tmp[i] = v[i];
+    for (int i = 1; i < n; i++) {
+        float x = tmp[i];
+        int j = i - 1;
+        while (j >= 0 && tmp[j] > x) { tmp[j + 1] = tmp[j]; j--; }
+        tmp[j + 1] = x;
+    }
+    if (n % 2 == 0) return (float)(((double)tmp[n / 2 - 1] + (double)tmp[n / 2]) / 2.0);
+    return tmp[(n - 1) / 2];
+}
+
+int gurt_unfold_ex(float *data, int32_t nrays, int32_t ngates, const double *nyq,
+                   int32_t radius, double thresh, const float *ref, int32_t ref_nrays,
+                   int32_t ref_ngates, const int32_t *ray_map, const int32_t *gate_map,
+                   const uint8_t *region, int32_t max_pos, int32_t max_neg, int32_t az_rays,
+                   int32_t shear, const uint8_t *protect, int64_t *n_unfolded)
+{
+    if (!data || !nyq || nrays < 0 || ngates < 0 || radius < 0 || az_rays < 0 ||
+        (ref && (!ray_map || !gate_map || ref_nrays <= 0 || ref_ngates <= 0)))
+        return GURT_EARG;
+    const int azn = 3 * (az_rays > 1 ? az_rays : 1) + 1;
+    const int ng_cap = 2 * radius + 4;
+    float *good = (float *)malloc(sizeof(float) * (size_t)ng_cap);
+    float *azb = (float *)malloc(sizeof(float) * (size_t)azn);
+    float *ub = (float *)malloc(sizeof(float) * (size_t)(ng_cap + azn));
+    float *tmp = (float *)malloc(sizeof(float) * (size_t)(ng_cap + azn));
+    if (!good || !azb || !ub || !tmp) { free(good); free(azb); free(ub); free(tmp); return GURT_ENOMEM; }
+    const float f_thresh = (float)thresh, two = 2.0f;
+    int64_t changed = 0;
+    for (int ray = 0; ray < nrays; ray++) {
+        const float nq = (float)nyq[ray];
+        if (!(nq > 0.0f) || !isfinite(nq)) continue;
+        for (int gate = 0; gate < ngates; gate++) {
+            float *pd = data + IDX(ray, gate, ngates);
+            const float orig = *pd;
+            if (isnan(orig) || (region && !region[IDX(ray, gate, ngates)]) ||
+                (protect && protect[IDX(ray, gate, ngates)]))
+                continue;
+            int abort = 0, numgood = 0;
+            float locvalue = 0.0f;
+            if (ref) {
+                int rr = ray_map[ray], rg = gate_map[gate];
+                if (rr < 0 || rg < 0 || rr >= ref_nrays || rg >= ref_ngates) {
+                    abort = 1;
+                } else {
+                    const float *R = ref + IDX(rr, 0, ref_ngates);
+                    int lg = rg, count = 0;
+                    while (lg >= 0 && count <= radius) {
+                        if (!isnan(R[lg])) good[numgood++] = R[lg];
+                        count++; lg--;
+                    }
+                    lg = rg + 1; count = 0;
+                    while (lg < ref_ngates && count <= radius) {
+                        if (!isnan(R[lg])) good[numgood++] = R[lg];
+                        count++; lg++;
+                    }
+                    if (numgood == 0)
+                        while (lg < ref_ngates && numgood == 0) {
+                            if (!isnan(R[lg])) good[numgood++] = R[lg];
+                            lg++;
+                        }
+                    if (numgood == 0) {
+                        lg = rg - radius;
+                        while (lg >= 0 && numgood == 0) {
+                            if (!isnan(R[lg])) good[numgood++] = R[lg];
+                            lg--;
+                        }
+                    }
+                    if (numgood > 0) locvalue = med32(good, numgood, tmp);
+                    else abort = 1;
+                }
+            }
+            if (!ref || abort) {
+                int lg = gate - 1, count = 0;
+                numgood = 0;
+                while (lg >= 0 && count <= radius) {
+                    float v = data[IDX(ray, lg, ngates)];
+                    if (!isnan(v)) good[numgood++] = v;
+                    count++; lg--;
+                }
+                int ray_ok = numgood > 0;
+                float lv_ray = ray_ok ? med32(good, numgood, tmp) : 0.0f;
+                locvalue = lv_ray;
+                abort = !ray_ok;
+                if (az_rays > 0) {
+                    int nz = 0;
+                    for (int k = 1; k <= az_rays; k++) {
+                        int rr2 = ray - k;
+                        if (rr2 < 0) break;
+                        for (int g2 = gate - 1; g2 < gate + 2; g2++)
+                            if (g2 >= 0 && g2 < ngates) {
+                                float v2 = data[IDX(rr2, g2, ngates)];
+                                if (!isnan(v2)) azb[nz++] = v2;
+                            }
+                    }
+                    if (nz > 0) {
+                        float lv_az = med32(azb, nz, tmp);
+                        if (ray_ok) {
+                            for (int q = 0; q < numgood; q++) ub[q] = good[q];
+                            for (int q = 0; q < nz; q++) ub[numgood + q] = azb[q];
+                            locvalue = med32(ub, numgood + nz, tmp);
+                            if (shear && (fabsf(orig - lv_ray) <= f_thresh * nq ||
+                                          fabsf(orig - lv_az) <= f_thresh * nq))
+                                abort = 1;
+                        } else {
+                            locvalue = lv_az;
+                            abort = 0;
+                        }
+                    }
+                }
+            }
+            float newvalue = orig, mindiff = fabsf(newvalue - locvalue);
+            if (!abort && mindiff > f_thresh * nq) {
+                int unf = 0, prev = 0, nfold = 0;
+                long steps = 0;
+                while (!abort && steps < 100000) {
+                    steps++;
+                    if (unf == prev || prev == 0) {
+                        prev = unf;
+                        if (newvalue < locvalue) { newvalue = newvalue + two * nq; unf = 1; }
+                        else { newvalue = newvalue - two * nq; unf = -1; }
+                        nfold++;
+                        int cap = unf == 1 ? max_pos : max_neg;
+                        if (cap > 0 && nfold > cap) {
+                            abort = 1;
+                        } else {
+                            float newdiff = fabsf(newvalue - locvalue);
+                            if (newdiff < mindiff) { *pd = newvalue; mindiff = newdiff; }
+                        }
+                    } else {
+                        abort = 1;
+                    }
+                }
+            }
+            if (*pd != orig) changed++;
+        }
+    }
+    free(good); free(azb); free(ub); free(tmp);
+    if (n_unfolded) *n_unfolded = changed;
+    return GURT_OK;
+}

@@ -1,0 +1,7 @@
+{
+  "gurt_recipe": 1,
+  "steps": [
+    {"op": "clutter_smart", "vel_max": 1.0, "dbz_min": 10, "suffix": "_F", "fields": ["DBZ", "VEL"]}
+  ],
+  "output": {"format": "dorade"}
+}

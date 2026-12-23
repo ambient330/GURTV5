@@ -126,7 +126,6 @@ def _time_to_nexrad(time_unix: float):
     return julian + 1, ms
 
 
-
 class NexradMsg31Writer:
 
     def __init__(self,

@@ -1,0 +1,8 @@
+{
+  "gurt_recipe": 1,
+  "input": {"glob": "*", "recursive": false},
+  "steps": [
+    {"op": "vortex_adjust", "field": "VG", "window": "sweep", "taper_km": 3, "track": "vortex_detections.csv"}
+  ],
+  "output": {"format": "dorade", "compat": "standard"}
+}

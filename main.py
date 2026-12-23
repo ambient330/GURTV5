@@ -6,7 +6,7 @@
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
 """
-GURT Vispy — Radar viewer using VisPy for GPU-accelerated PPI rendering.
+GURT-view — Radar viewer using VisPy for GPU-accelerated PPI rendering.
 
 Supports (all reading routed through readers.detect_format + the readers/
 package — no pyart dependency):
@@ -40,6 +40,23 @@ Dependencies:
 """
 
 import os
+import sys
+
+# "GURT.exe iq ...", "GURT.exe run ...": the gurt_cli commands, without loading the GUI. freeze_support comes first
+# because the worker processes of -j N start this same file.
+GURT_COMMANDS = ("run", "pipeline", "validate", "ops", "init", "iq", "tormodel", "obanplot", "filelist", "motion",
+                 "azjitter", "oban", "asce7")
+if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
+    if len(sys.argv) > 1 and sys.argv[1] in GURT_COMMANDS:
+        for _s in (sys.stdout, sys.stderr):          # a file name the console cannot show must not stop the run
+            if hasattr(_s, "reconfigure"):
+                _s.reconfigure(errors="replace")
+        import gurt_cli
+        __file__ = gurt_cli.__file__                 # -j N: the workers load gurt_cli, not the GUI
+        sys.exit(gurt_cli.main())
+
 from datetime import datetime, timezone
 
 import numpy as np
@@ -67,7 +84,6 @@ if _GUI_DIR not in _sys.path:
 
 import brushes
 
-# ── GUI module (importable) ───────────────────────────────────────────────────
 from gurt_gui import (
     GURTVispy,
     PPICanvas,
@@ -87,16 +103,15 @@ from gurt_gui import (
 # Data model and file loaders live in gurt_core.py (GUI-free, shared with gurt_cli.py).
 from gurt_core import SweepData, RadarVolume, _load_dorade, _load_grib2, load_radar_file
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Volume cache + background prefetch
-# ══════════════════════════════════════════════════════════════════════════════
 
 import threading
 import sys
 
 _CACHE_MAX_BYTES   = 512 * 1024 * 1024   # 512 MB ceiling
 _CACHE_MAX_ENTRIES = 8                    # never keep more than 8 volumes
-_PREFETCH_AHEAD    = 3                    # files to prefetch in each direction
+_PREFETCH_AHEAD    = 2                    # files to prefetch ahead (browsing direction)
+_PREFETCH_BEHIND   = 1                    # ... and behind
 
 
 def _volume_bytes(vol: RadarVolume) -> int:
@@ -106,6 +121,9 @@ def _volume_bytes(vol: RadarVolume) -> int:
         for arr in sw.fields.values():
             try:
                 total += arr.nbytes
+                m = getattr(arr, "_mask", None)          # masked arrays: the mask is extra memory
+                if m is not None and getattr(m, "ndim", 0):
+                    total += m.nbytes
             except AttributeError:
                 pass
         for attr in ("azimuth", "elevation", "ranges"):
@@ -136,17 +154,23 @@ class VolumeCache:
         self._bytes_used  = 0
         self._lock        = threading.Lock()
         self._inflight    = set()        # paths currently being fetched
+        self._done        = threading.Condition(self._lock)   # signaled when a fetch ends
         self._queue       = []           # paths waiting for the prefetch worker
         self._worker      = None
 
-    # ── public ────────────────────────────────────────────────────────────────
 
     def get(self, path: str) -> RadarVolume:
         """Return volume for *path*, loading synchronously if not cached."""
         with self._lock:
+            # the prefetch thread is already reading this file: wait for it rather
+            # than reading it a second time (twice the I/O, twice the memory)
+            while path in self._inflight and path not in self._cache:
+                self._done.wait(timeout=0.25)
             if path in self._cache:
                 self._touch(path)
                 return self._cache[path]
+            # drop queued prefetches that are now stale; the next navigation re-queues
+            self._queue = [p for p in self._queue if p != path]
         # Not in cache — load on the calling thread (foreground)
         vol = self._load_fn(path)
         with self._lock:
@@ -203,20 +227,19 @@ class VolumeCache:
                 "max_bytes":  self._max_bytes,
             }
 
-    # ── internal ──────────────────────────────────────────────────────────────
 
     def _bg_load(self, path: str):
+        vol = None
         try:
             vol = self._load_fn(path)
         except Exception:
-            return          # silently skip; foreground will show the error
-        finally:
-            with self._lock:
-                self._inflight.discard(path)
+            pass            # silently skip; foreground will show the error
         with self._lock:
             # Only insert if still needed (foreground may have loaded it already)
-            if path not in self._cache:
+            if vol is not None and path not in self._cache:
                 self._insert(path, vol)
+            self._inflight.discard(path)
+            self._done.notify_all()
 
     def _touch(self, path: str):
         """Move *path* to most-recently-used end (call with lock held)."""
@@ -242,14 +265,12 @@ class VolumeCache:
         self._order.append(path)
         self._bytes_used  += size
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Entry point
-# ══════════════════════════════════════════════════════════════════════════════
 
 def main():
     import argparse
     parser = argparse.ArgumentParser(
-        description="GURT Vispy — GPU-accelerated radar viewer")
+        description="GURT-view — GPU-accelerated radar viewer")
     grp = parser.add_mutually_exclusive_group()
     grp.add_argument("--folder", "-d", metavar="DIR")
     grp.add_argument("--file",   "-f", metavar="FILE")
@@ -269,8 +290,8 @@ def main():
         load_fn=cache.get,
     )
 
-    # ── Hook load_current_file to trigger prefetch after every navigation ──────
     _orig_load = app.load_current_file
+    _last_index = [0]
 
     def _patched_load():
         _orig_load()
@@ -279,15 +300,19 @@ def main():
         fi = app.file_index
         if len(fl) < 2:
             return
-        candidates = []
-        for delta in range(1, _PREFETCH_AHEAD + 1):
-            candidates.append(fl[(fi + delta) % len(fl)])
-            candidates.append(fl[(fi - delta) % len(fl)])
-        cache.prefetch(candidates)
+        handles = getattr(app._load_fn, "handles", None)
+        if handles is not None and handles(fl[fi]):
+            return              # I/Q series: IQ_beta.iq_folder does its own read-ahead
+        # browsing direction first (next files when stepping forward, previous
+        # ones when stepping back), then one file the other way
+        step = -1 if fi == (_last_index[0] - 1) % len(fl) else 1
+        _last_index[0] = fi
+        candidates = [fl[(fi + step * d) % len(fl)] for d in range(1, _PREFETCH_AHEAD + 1)]
+        candidates += [fl[(fi - step * d) % len(fl)] for d in range(1, _PREFETCH_BEHIND + 1)]
+        cache.prefetch([c for c in dict.fromkeys(candidates) if c != fl[fi]])
 
     app.load_current_file = _patched_load
 
-    # ── CfRadial export: wire the real implementation onto the GUI's stub ──────
     def _set_status(msg):
         try:
             app.file_var.set(msg)
@@ -358,7 +383,7 @@ def main():
                 if app.volume is None:
                     messagebox.showinfo("Export DORADE", "No radar file loaded.")
                     return
-                idx = [app.sweep_index.get()] if scope == "sweep" else None
+                idx = [app.sweep_index.get()] if scope == "sweep" else getattr(app, "_dorade_sweeps", None)
                 paths = write_dorade(app.volume, out_dir, sweep_indices=idx, compat=compat)
                 messagebox.showinfo("Export DORADE", f"Wrote {len(paths)} sweepfile(s) to:\n{out_dir}")
             else:
@@ -367,10 +392,15 @@ def main():
                     return
                 orig_idx = app.file_index
                 n_files, errors = 0, []
+                want = getattr(app, "_dorade_sweeps", None)     # same sweep numbers in every file; files with fewer sweeps use what they have
                 for i, fpath in enumerate(app.file_list):
                     try:
                         _set_status(f"Exporting {i+1}/{len(app.file_list)}: {os.path.basename(fpath)}…")
-                        write_dorade(cache.get(fpath), out_dir, volume_number=i + 1, compat=compat)
+                        v_ = cache.get(fpath)
+                        sel_ = None if want is None else [k for k in want if k < len(v_.sweeps)]
+                        if sel_ is not None and not sel_:
+                            raise ValueError("none of the chosen sweeps exist in this file")
+                        write_dorade(v_, out_dir, sweep_indices=sel_, volume_number=i + 1, compat=compat)
                         n_files += 1
                     except Exception as e:
                         errors.append(f"{os.path.basename(fpath)}: {e}")
@@ -446,7 +476,7 @@ def main():
         _NEXRAD_FIELD_ALIASES = {
             "REF": ("REF", "DBZH", "DBZ", "DBZHC", "DBZVC_F", "DBZVC",
                     "DBMHC", "reflectivity"),
-            "VEL": ("VEL", "VE", "VU", "VELH", "velocity"),
+            "VEL": ("VEL", "VE", "VU", "VC", "VM", "VELH", "velocity"),
             "SW":  ("SW", "WIDTH", "width", "spectrum_width"),
             "ZDR": ("ZDR",),
             "PHI": ("PHI", "PHIDP", "differential_phase"),
@@ -574,7 +604,73 @@ def main():
 
     app._do_nexrad_export = _do_nexrad_export
 
-    # ── Batch boundary edit (folder): wire the real implementation onto the ────
+    def _do_export_formats(cfg):
+        """Write every ticked format (NEXRAD .ar2v, CfRadial, DORADE) for the chosen scope, then show ONE summary."""
+        from tkinter import messagebox
+        out_dir, scope = cfg["dir"], cfg["scope"]
+        compat = "dreader" if app._dorade_dreader.get() else "standard"
+        writers = []                       # (label, fn(vol, sweep_indices, volume_number) -> list of paths)
+        if cfg.get("ar2v"):
+            writers.append(("NEXRAD (.ar2v)",
+                            lambda v, idx, n: [_write_nexrad_volume(v, out_dir, sweep_indices=idx)]))
+        if cfg.get("cfradial"):
+            writers.append(("CfRadial (.nc)",
+                            lambda v, idx, n: [write_cfradial(v, out_dir, sweep_indices=idx)]))
+        if cfg.get("dorade"):
+            writers.append(("DORADE sweepfiles",
+                            lambda v, idx, n: list(write_dorade(v, out_dir, sweep_indices=idx, compat=compat,
+                                                                **({"volume_number": n} if n else {})))))
+        if not writers:
+            messagebox.showinfo("Export", "No export formats are ticked in Edit > Export Settings.")
+            return
+        counts = {lbl: 0 for lbl, _ in writers}
+        errors = []
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            if scope in ("sweep", "volume"):
+                if app.volume is None:
+                    messagebox.showinfo("Export", "No radar file loaded.")
+                    return
+                idx = [app.sweep_index.get()] if scope == "sweep" else None
+                for lbl, fn in writers:
+                    try:
+                        counts[lbl] += len(fn(app.volume, idx, None))
+                    except Exception as e:
+                        errors.append(f"{lbl}: {e}")
+            else:
+                if not app.file_list:
+                    messagebox.showwarning("Export", "No files loaded.")
+                    return
+                for i, fpath in enumerate(app.file_list):
+                    try:
+                        v = cache.get(fpath)
+                    except Exception as e:
+                        errors.append(f"{os.path.basename(fpath)}: {e}")
+                        continue
+                    for lbl, fn in writers:
+                        _set_status(f"Exporting {i+1}/{len(app.file_list)}: {os.path.basename(fpath)} "
+                                    f"({lbl})…")
+                        try:
+                            counts[lbl] += len(fn(v, None, i + 1))
+                        except Exception as e:
+                            errors.append(f"{os.path.basename(fpath)} [{lbl}]: {e}")
+            what = {"sweep": f"sweep {app.sweep_index.get()}" if app.volume is not None else "sweep",
+                    "volume": "current volume", "all": f"{len(app.file_list)} file(s)"}[scope]
+            msg = f"Exported {what} to:\n{out_dir}\n\n" + "\n".join(
+                f"  {lbl}: {n} file{'s' if n != 1 else ''}" for lbl, n in counts.items())
+            if errors:
+                msg += f"\n\nErrors ({len(errors)}):\n" + "\n".join(errors[:6])
+                if len(errors) > 6:
+                    msg += f"\n… and {len(errors) - 6} more"
+            messagebox.showinfo("Export — Done", msg)
+        except Exception as e:
+            messagebox.showerror("Export", f"Export failed:\n{e}")
+        finally:
+            _set_status("")
+
+    app._do_export_formats = _do_export_formats
+
+
     # GUI's stub. Reuses whatever polygon + edit mode the user set up
     # interactively (see gurt_gui.BatchBoundaryEditDialog), loads every file in
     # the currently opened folder through the same cache used for navigation,
@@ -647,7 +743,6 @@ def main():
 
     app._do_batch_boundary_edit = _do_batch_boundary_edit
 
-    # ── Despeckle the whole folder -> CfRadial ─────────────────────────────────
     # Every PPI sweep of every file in the open folder is despeckled (DREADER
     # despeck_parm, libgurt when available), written to *dst* (a new field, so the
     # source field survives next to it), and each volume is saved as CfRadial in

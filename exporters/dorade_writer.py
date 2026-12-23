@@ -61,8 +61,6 @@ def dorade_names(field_names):
     return out
 
 
-
-
 def _scale_for(name, arr, override=None):
     """Power-of-ten scale (raw = value * scale) that fits int16; LROSE's usual one when it fits."""
     if override:

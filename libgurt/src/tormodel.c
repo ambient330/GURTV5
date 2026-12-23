@@ -20,7 +20,6 @@
 #define APPEARTH 8483000.0              /* 4/3 earth radius */
 #define EARTHRAD 6371000.0
 
-/* ---- coordinates.c ------------------------------------------------------------------- */
 
 static void convert_angle(float *angle)
 {
@@ -44,7 +43,6 @@ static int convert_cart(float mag, float angle, float *x, float *y)
     return 0;
 }
 
-/* ---- interpolate.c ------------------------------------------------------------------- */
 
 static int calc_cubicspline(int32_t numpts, const int32_t *x, const float *y, float *coeffs)
 {
@@ -97,7 +95,6 @@ static void eval_linearspline(int32_t numpts, const int32_t *x, const float *y,
     }
 }
 
-/* ---- procmodel.c: interp_tornado ----------------------------------------------------- */
 
 GURT_API int gurt_tor_interp(int32_t numobs, const int32_t *tobs, const float *obs,
                              int32_t numt, int32_t t0, int32_t dt, float *state)
@@ -177,7 +174,6 @@ done:
     return rc;
 }
 
-/* ---- procmodel.c: calc_gridpoint ------------------------------------------------------ */
 
 typedef struct { float tordist, posang, speed, direc; } Wind;
 
@@ -285,7 +281,7 @@ GURT_API int gurt_tor_maxgrid(const float *state, int32_t numt, int32_t nsteps,
         for (int32_t x = 0; x < numx; x++) {
             float xpos = (float)(x0 + x * dx), best = 0.0f;
             int32_t bt = 0;
-            for (int32_t i = -1; i < nsteps; i++) {      /* i = -1: the neighbour's winning step first */
+            for (int32_t i = -1; i < nsteps; i++) {      /* i = -1: the neighbor's winning step first */
                 int32_t t = (i < 0) ? (seed < nsteps ? seed : 0) : i;
                 const float *s = state + (size_t)t * GURT_TOR_NSTATE;
                 int skip = 0;
@@ -325,7 +321,6 @@ GURT_API int gurt_tor_point(const float *state, int32_t numt, float xpos, float 
     return GURT_OK;
 }
 
-/* ---- coordinates.c: calc_latlon for a point on the ground (elevation 0) --------------- */
 
 GURT_API int gurt_tor_latlon(float radar_lat, float radar_lon, float xpos, float ypos,
                              float *lat, float *lon)

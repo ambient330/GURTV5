@@ -233,7 +233,6 @@ class GroundClutterFilter:
                     break
         return interpolated_spectrum_batch
 
-    # def _get_interpolation_width_L(self, poly_order):
     #     """
     #     Determines the interpolation half-width L based on polynomial order.
     #     This is a simplified lookup based on Table B1.
@@ -246,7 +245,6 @@ class GroundClutterFilter:
     #     Returns:
     #         int: The half-width L for interpolation.
     #     """
-    #     if poly_order <= 3: return 1
     #     elif poly_order <= 5: return 2
     #     elif poly_order <= 8: return 3
     #     elif poly_order <= 10: return 4

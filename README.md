@@ -1,17 +1,47 @@
 # GURT
 
+GURT 5.2.0 (codename *xeriq*) has two main parts:
+
+- **GURT-view**: the GUI, with PPI/RHI display, rendering, overlays and file handling (`gui/`, `main.py`).
+- **GURT-edit**: the editing tools, both the processing code (`edit/`) and the editing dialogs and brushes in the GUI.
+- **psiqii**: the I/Q engine (`IQ_beta/`, `iq_cli.py`); see `IQ.md`.
+
 GURT is a vispy + Tk radar viewer/editor (with libgurt, an optional C backend for the
 despeckle / deglitch / gap-fill / unfold / tormodel and, in the full release, axisymmetric-analysis routines).
 
-This is the full release, including DREADER-derived vortex detection/tracking and
-axisymmetric analysis. (Set `GURT_LITE=1` to disable those two tools and show empty
-placeholders instead.)
+This is the full release: DREADER-derived vortex detection/tracking and axisymmetric analysis, plus what the
+lite release leaves out - the Wurman et al. 2021 aspect-ratio correction and Vgmax (also as the swath product),
+a per-scan fitted radius of maximum wind, and RMW / Vp / Vgmax time-series plots. (Set `GURT_LITE=1` to disable
+the detection/tracking and axisymmetric tools and show empty placeholders instead.)
+
+New here? [TUTORIAL.md](TUTORIAL.md) walks through opening data, editing, colors and exporting.
 
 ## Batch processing
 
 Record editing steps in the GUI (**Recipe** menu) or write a JSON recipe, then run it over a
 folder headlessly with `python gurt_cli.py run recipe.json IN_DIR -o OUT_DIR`. See
 [RECIPES.md](RECIPES.md).
+
+### I/Q files
+
+The full guide to I/Q processing (formats, how the moments are made, products, the viewer dialog, every `iq` option, continuous mode) is in [`IQ.md`](IQ.md).
+
+Velocity dealiasing for I/Q data (`--dealias uvm` for staggered PRT, `--dealias unwrap` for a global unwrapped copy in a new `VG` field, `--fdc` for the 2-D false-dealias correction) and decoding of phase-coded data (`--phase-code sz8_64`, two trips; writes `DBZ2`/`VEL2`/`WIDTH2`/`SNR2`/`TRIP`) are described in [`IQ.md`](IQ.md). The phase-code decoder has only been tested on synthetic data. The same unwrapping is available to recipes as the `unwrap` step ([RECIPES.md](RECIPES.md)).
+
+`iq` converts I/Q files (IWRF, Vaisala RVP, RadarKit `.rkc`/`.rkr`, TDWR SMG1 and frxxIQ) to CfRadial, or to DORADE
+sweep files with `--dorade`:
+
+```
+GURT.exe iq D:\TDWR_IQ -o out                             every file on its own
+GURT.exe iq D:\cow2 -o out --continuous                   all files as one stream of pulses, new sweep at 0 deg
+GURT.exe iq D:\cow2 -o out --continuous --az-cut 135      new sweep at 135 deg
+GURT.exe iq D:\scans -o out --format rkc --dwell 1deg -j 4
+```
+
+`--format` is the input format: `auto` (default), `iwrf`, `rvpts`/`vaisala`, `rkc`/`rkr`/`radarkit`, `smg1`/`tdwr`
+or `frxx`. `--info` lists what the files contain and `iq -h` shows every option. With `--continuous` a sweep also ends at
+a hole in the data in which the antenna turned more than 90 degrees. All `gurt_cli.py` commands work the same from the
+exe (`GURT.exe run ...`) and from source (`python gurt_cli.py run ...`).
 
 ## Tornado wind model (tormodel)
 
@@ -51,12 +81,12 @@ keep the strongest; a minimum spacing can thin them. Then run the file (or a who
 
 **Variational Vr fit (optional, full build).** Tick *Fit the radial wind to the radar velocities* in the export dialog and
 the radial columns (`maxrad`, `corerad`, `decayrad`) are fitted to the Doppler velocities of every tracked scan instead of
-being typed in. The tangential profile and the track stay as tracked. One cost function is minimised over the whole track
+being typed in. The tangential profile and the track stay as tracked. One cost function is minimized over the whole track
 (`vrfit.py`): the squared misfit between the observed velocity and the model's beam-component velocity near each vortex
 (gates within 3 radii, at least 1.2 km), plus a penalty on scan-to-scan change of the parameters (*time coupling*; `0` =
 each scan alone, larger = stiffer) and a weak pull toward the dialog's starting values. A uniform background wind is
 fitted per scan, so the environmental flow and the vortex translation are not mistaken for inflow. A scan whose file has no
-usable velocity follows its neighbours. The dialog reports the misfit before / after and the fitted `maxrad` range
+usable velocity follows its neighbors. The dialog reports the misfit before / after and the fitted `maxrad` range
 (negative = inflow). Exponents are kept inside 0.2-3 (core) and -3 to -0.05 (decay).
 
 **Track smoothing.** tormodel adds the interpolated track's translation speed to the wind, so a jittery or mislinked track
@@ -91,3 +121,18 @@ GURT is free software, licensed under the **GNU General Public License, version 
   Marked as modified; full license text in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 * Runtime dependencies (vispy, matplotlib, numpy, Py-ART, netCDF4, Pillow, ...) keep their own
   licenses. 
+
+
+### Synthesized RHI
+
+In the viewer: **Analysis > RHI viewer…** opens an interactive window (or **RHI: click the PPI…** / right-click > *RHI along this ray* to pick the azimuth on the PPI; the cut is drawn on the PPI as a magenta line). It draws every gate as a polygon with the beam's true geometry, in the PPI's palette; change the azimuth with the slider, entry or Left/Right keys, pick field and range, wheel-zoom, drag to pan, and read values under the cursor. A true RHI sweep in a file is used as it is.
+
+`python gurt_cli.py rhi VOLUME --az 45 270 --field DBZ -o rhi_out` cuts the volume's PPI sweeps along the given azimuths
+and writes a height-versus-range image for each (add `--csv` for the numbers). Beam heights use the 4/3 earth radius
+model; nothing is extrapolated, so the gaps above, below and between beams stay empty (`--max-gap` sets how far apart two
+beams may be before the space between is left empty). `--width` averages the rays within that many degrees.
+
+### Browsing large folders
+
+The viewer reads the next few files in the direction you are stepping in the background (`GURT_PREFETCH_AHEAD`, default 3;
+`GURT_PREFETCH_MB`, default 1200, limits the combined size; `GURT_PREFETCH=0` turns it off).

@@ -1,0 +1,9 @@
+{
+  "gurt_recipe": 1,
+  "input":  {"glob": "*", "recursive": false},
+  "steps": [
+    {"op": "azjitter", "mode": "sweeps", "field": "DBZ", "max_shift": 1.0, "step": 0.05,
+     "note": "Needs sweeps that turn both ways. Finds the shift that makes adjacent clockwise and counter-clockwise sweeps agree, adds it to clockwise sweeps and subtracts it from counter-clockwise ones. Set shift to apply a known value. mode rays corrects a per-ray error in each sweep when every sweep turns the same way."}
+  ],
+  "output": {"format": "cfradial"}
+}

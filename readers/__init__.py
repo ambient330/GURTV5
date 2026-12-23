@@ -10,3 +10,7 @@ from .cfradial_reader import read_cfradial
 from .odim_h5_reader import read_odim_h5, is_odim_h5
 from .ukmo_reader import read_ukmo, is_ukmo
 from .nexrad_level2 import read_nexrad_level2, is_nexrad_level2
+from .nexrad_level3 import read_nexrad_level3, is_nexrad_level3
+from .cinradReader import read_cinrad_any, is_cinrad_any
+from .sigmet_reader import read_sigmet
+from .nssl_lidar_reader import read_nssl_lidar, is_nssl_lidar

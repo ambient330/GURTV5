@@ -4,7 +4,7 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""DREADER cross-section extraction (extractor modes 4 and 5) for GURT.
+"""GURT-view: DREADER cross-section extraction (extractor modes 4 and 5) for GURT.
 
 Ported from the DREADER C source (`extract_radxsec` and `extract_angxsec` in
 procmatrix.c, `calc_dist` / `calc_cartesian` in coordinates.c).
@@ -26,7 +26,7 @@ Differences from the C code, all deliberate:
   * Rays are ordered by azimuth rather than by array index, so the arc is
     contiguous for sweeps that start mid-circle and for counter-clockwise scans
     (the C code's direct = -1 case collapses to the same result).
-  * Neighbour rays are looked up circularly, but a neighbour more than 3x the
+  * Neighbor rays are looked up circularly, but a neighbor more than 3x the
     median beam spacing away (a sector-scan edge) counts as missing.
   * Slant range / flat geometry as in calc_cartesian; a 4/3-earth beam height
     is added for the radial output.
@@ -41,7 +41,7 @@ import numpy as np
 TOL = 1.0e-6
 EARTH_43 = 8483000.0          # DREADER's APPEARTHRAD (4/3 earth radius)
 
-VELOCITY_NAMES = {"VEL", "VE", "VU", "VR", "V", "VELH", "VELOCITY"}
+VELOCITY_NAMES = {"VEL", "VE", "VU", "VC", "VM", "VR", "V", "VELH", "VELOCITY", "VG", "VADJ", "VGADJ"}   # VG = ground-level velocity, VADJ/VG_ADJ = vortex_adjust outputs
 
 
 def is_velocity_field(name):
@@ -88,7 +88,6 @@ def _nearest_gate(rng_m, r0):
     return int(np.argmin(np.abs(rng_m - r0)))
 
 
-# ───────────────────────────────────────────────────────────────── radial
 def radial_xsection(sweep, azimuth_deg):
     """All gates along the ray nearest *azimuth_deg*.
 
@@ -114,7 +113,6 @@ def radial_xsection(sweep, azimuth_deg):
             "range_m": rng, "horiz_m": horiz, "height_m": height, "fields": fields}
 
 
-# ───────────────────────────────────────────────────────────────── angular
 def angular_xsection(sweep, azimuth_deg, range_m, max_radius_m=0.0,
                      velocity_field=None, air_density=1.0):
     """All rays within *max_radius_m* (arc length) of the center ray, at one range.
@@ -143,14 +141,14 @@ def angular_xsection(sweep, azimuth_deg, range_m, max_radius_m=0.0,
     if win.size < 3:
         raise ValueError("Fewer than 3 rays inside the arc window.")
 
-    # circular azimuth ordering of the WHOLE sweep, for the +/-1 neighbours
+    # circular azimuth ordering of the WHOLE sweep, for the +/-1 neighbors
     order = np.argsort(az, kind="stable")
     pos = np.empty(n, int)
     pos[order] = np.arange(n)
     gaps = np.diff(np.r_[az[order], az[order][0] + 360.0])
     med_gap = float(np.median(gaps[gaps > 0])) if np.any(gaps > 0) else 1.0
 
-    def neighbour(r, step):
+    def neighbor(r, step):
         p = pos[r]
         q = (p + step) % n
         gap = gaps[p] if step > 0 else gaps[(p - 1) % n]
@@ -194,7 +192,7 @@ def angular_xsection(sweep, azimuth_deg, range_m, max_radius_m=0.0,
         for i, r in enumerate(win):
             if r == rc or chord[i] <= TOL or not good[i]:
                 continue
-            rm, rp = neighbour(r, -1), neighbour(r, +1)
+            rm, rp = neighbor(r, -1), neighbor(r, +1)
             if rm is None or rp is None:
                 continue
             vm, vp = v_all[rm], v_all[rp]
@@ -218,7 +216,6 @@ def angular_xsection(sweep, azimuth_deg, range_m, max_radius_m=0.0,
     return out
 
 
-# ───────────────────────────────────────────────────────────────── CSV
 def xsection_to_csv(xs, path):
     """Write a cross-section in DREADER's column style (values only, comma-delimited)."""
     names = list(xs["fields"])

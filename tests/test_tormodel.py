@@ -100,7 +100,7 @@ raw = open(tmp, newline="").read()
 lines = raw.split("\r\n")
 hd = dict(l.split(" ", 1) for l in lines[:13])
 check("swath header", hd["nx"] == str(m.numx) and hd["ny"] == str(m.numy) and hd["X0"] == str(params["grid"]["x0"])
-      and float(hd["Y0"]) == params["grid"]["y0"] and hd["dx"] == str(params["grid"]["dx"]) and hd["pr"] == "vmax"
+      and float(hd["Y0"]) == params["grid"]["y0"] and hd["dx"] == str(params["grid"]["dx"]) and hd["pr"] == "vgmax"
       and hd["UT"] == str(m.stime) and raw.endswith("\r\n"))
 rows = np.array([[float(v) for v in l.split()] for l in lines[13:] if l])
 ref = m.maxgrid(m.numt)
@@ -239,5 +239,20 @@ if nat is not None and hasattr(nat, "tor_maxgrid"):
     base = nat.tor_maxgrid(m.state, m.numt, g["x0"], g["dx"], m.numx, g["y0"], g["dy"], m.numy, threads=1)
     par = nat.tor_maxgrid(m.state, m.numt, g["x0"], g["dx"], m.numx, g["y0"], g["dy"], m.numy, threads=3)
     check("max grid threads=1 equals threads=3 (bit-identical)", np.array_equal(base, par))
+
+# match_vgmax: the model's peak ground wind (maxtan + track speed) follows the detections' Vgmax
+_dets = []
+for i in range(40):
+    tt_ = 1370042258 + 10 * i
+    _dets.append({"time": tt_, "lat": 35.45 + 0.0, "lon": -97.97 + 0.00018 * 10 * i,      # ~16 m/s toward the east
+                  "diameter_m": 400.0, "delta_v": 120.0, "rmw_m": 200.0, "dv_adj": 120.0, "vgmax": 90.0})
+_rd = {"name": "T", "lat": 35.43, "lon": -97.80, "elev": 1}
+_t0, _i0 = T.params_from_track(_dets, _rd, use_fit=True, match_vgmax=False)
+_t1, _i1 = T.params_from_track(_dets, _rd, use_fit=True, match_vgmax=True)
+_o0, _o1 = T.parse_params(_t0)["obs"][:, 3], T.parse_params(_t1)["obs"][:, 3]
+_mid = slice(8, -8)
+check("match_vgmax off keeps maxtan = dV/2", abs(np.median(_o0[_mid]) - 60.0) < 0.5, str(np.median(_o0[_mid])))
+check("match_vgmax sets maxtan = Vgmax - track speed (peak = Vgmax)",
+      abs(np.median(_o1[_mid]) + 16.0 - 90.0) < 4.0 and _i1["vgmax_matched"] > 0, str(np.median(_o1[_mid])))
 print("ALL PASSED" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

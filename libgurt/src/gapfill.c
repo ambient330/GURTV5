@@ -52,3 +52,43 @@ GURT_API int gurt_gapfill(float *data, int32_t nrays, int32_t ngates,
     free(nb);
     return GURT_OK;
 }
+
+
+/* gui/brushes.py's _ordered_local_fill_core: repeated raster passes; a target
+ * gate still at bad_val takes the median/mean of its valid 3x3 neighbors once
+ * it has >= 2 of them, and that fill is seen by the rest of the pass. */
+GURT_API int gurt_ordered_fill(double *data, int32_t nrays, int32_t ngates, double bad_val,
+                               const uint8_t *target, int32_t use_median, int32_t max_passes,
+                               int64_t *n_filled)
+{
+    if (!data || !target || nrays < 0 || ngates < 0) return GURT_EARG;
+    int64_t nf = 0;
+    double vals[8];
+    for (int p = 0; p < max_passes; p++) {
+        int changed = 0;
+        for (int ray = 0; ray < nrays; ray++)
+            for (int gate = 0; gate < ngates; gate++) {
+                size_t k = IDX(ray, gate, ngates);
+                if (!target[k] || fabs(data[k] - bad_val) > 1.0e-5) continue;
+                int r0 = ray > 0 ? ray - 1 : 0, r1 = ray + 2 < nrays ? ray + 2 : nrays;
+                int g0 = gate > 0 ? gate - 1 : 0, g1 = gate + 2 < ngates ? gate + 2 : ngates;
+                int n = 0;
+                for (int rr = r0; rr < r1; rr++)
+                    for (int gg = g0; gg < g1; gg++) {
+                        if (rr == ray && gg == gate) continue;
+                        double v = data[IDX(rr, gg, ngates)];
+                        if (fabs(v - bad_val) > 1.0e-5) vals[n++] = v;
+                    }
+                if (n < 2) continue;
+                double nv;
+                if (use_median) nv = median_inplace(vals, n);
+                else { double s = 0.0; for (int i = 0; i < n; i++) s += vals[i]; nv = s / n; }
+                data[k] = nv;
+                changed = 1;
+                nf++;
+            }
+        if (!changed) break;
+    }
+    if (n_filled) *n_filled = nf;
+    return GURT_OK;
+}

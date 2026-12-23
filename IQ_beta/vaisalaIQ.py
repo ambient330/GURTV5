@@ -175,7 +175,6 @@ class vaisalafile:
         self._read_pulse_info(data, verbose=verbose)
         self._read_pulses(data, verbose=verbose)
 
-    # ---- internal helpers -------------------------------------------------
     @staticmethod
     def _load_bytes(filename, verbose=True):
         if filename.lower().endswith('.bz2'):

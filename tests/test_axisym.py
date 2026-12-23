@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""C (libgurt) vs Python reference for the axisymmetric / patch analyses on a synthetic vortex.
+"""C (libgurt) vs Python reference for the axisymmetric / patch analyzes on a synthetic vortex.
 Run from GURTv4/:  python tests/test_axisym.py"""
 import os
 import sys
@@ -55,6 +55,8 @@ def same(x, y, tol=1e-6):
         return len(x) == len(y) and all(same(p, q, tol) for p, q in zip(x, y))
     if x is None or y is None:
         return x is None and y is None
+    if isinstance(x, str):
+        return x == y
     if isinstance(x, float) and np.isnan(x):
         return isinstance(y, float) and np.isnan(y)
     return close(float(x), float(y), tol)
@@ -71,18 +73,18 @@ for seed, kw in [(1, {}), (2, dict(center=(-9.0, 5.0), vt=45.0, rmax=0.8)),
               f"({len(a['rings']) if a else 0} rings)")
     for kwp in (dict(base_diam_km=1.2, numdiam=1.5), dict(base_diam_km=0.8, numdiam=1.0, storm_speed_ms=12.0, storm_dir_deg=250.0)):
         a = M._patch_py(vel, az, r, c, beamwidth_deg=1.0, air_density=1.1, **kwp)
-        b = M.compute_dreader_patch(vel, az, r, c, beamwidth_deg=1.0, air_density=1.1, **kwp)
+        b = M._compute_patch_core(vel, az, r, c, beamwidth_deg=1.0, air_density=1.1, **kwp)
         check(f"patch seed {seed} {kwp['base_diam_km']}", same(a, b, 1e-6), "" if a else "(None both)")
     ex = ((c[0] - 0.3, c[1]), (c[0] + 0.3, c[1]))
     a = M._patch_py(vel, az, r, c, 1.0, extrema=ex)
-    b = M.compute_dreader_patch(vel, az, r, c, 1.0, extrema=ex)
+    b = M._compute_patch_core(vel, az, r, c, 1.0, extrema=ex)
     check(f"patch extrema seed {seed}", same(a, b, 1e-6))
 
 # degenerate inputs
 empty = np.full((360, 100), np.nan)
 az = np.arange(360.0); r = np.arange(1, 101) * 0.25
 check("axisym on empty sweep is None", M.compute_axisymmetric(empty, az, r, (5, 5), 0, 0.5, 20) is None)
-check("patch on empty sweep is None", M.compute_dreader_patch(empty, az, r, (5, 5), 1.0) is None)
+check("patch on empty sweep is None", M._compute_patch_core(empty, az, r, (5, 5), 1.0) is None)
 check("masked input accepted", M.compute_axisymmetric(np.ma.masked_invalid(vortex()[0]), *vortex()[1:3], vortex()[3], 0.5, None, 12.0) is not None)
 print("ALL PASSED" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

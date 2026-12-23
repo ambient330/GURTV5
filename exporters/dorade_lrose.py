@@ -249,7 +249,6 @@ def _ray_times(sw, nrays: int, base: datetime) -> List[datetime]:
     return [base + timedelta(seconds=dur * i / max(nrays - 1, 1)) for i in range(nrays)]
 
 
-# ── block builders ─────────────────────────────────────────────────────────
 def _b_comment(text: str) -> bytes:
     t = (text or "").strip() or "Written by GURT dorade_writer.py"
     return struct.pack(_F_COMM, b"COMM", 508, _b(t, 499) + b"\0")
@@ -380,11 +379,13 @@ def _b_ryib(sweep_num: int, t: datetime, az: float, el: float,
                        az, el, MISSING_POWER, scan_rate, 0)
 
 
-def _b_asib(vol, az: float, el: float) -> bytes:
+def _b_asib(vol, az: float, el: float, plat=None) -> bytes:
+    """plat = (ew, ns, vert, heading) of this ray for a moving platform (None: a fixed radar, zeros)."""
+    ew, ns, vt, hd = plat if plat is not None else (0.0, 0.0, 0.0, 0.0)
     v = [float(vol.longitude), float(vol.latitude), float(vol.altitude) / 1000.0,
          0.0,                                      # altitude_agl
-         0.0, 0.0, 0.0,                            # ew/ns/vert velocity
-         0.0, 0.0, 0.0, 0.0,                       # heading roll pitch drift
+         float(ew), float(ns), float(vt),          # ew/ns/vert velocity
+         float(hd), 0.0, 0.0, 0.0,                 # heading roll pitch drift
          az, el,                                   # rotation_angle, tilt
          0.0, 0.0, 0.0, 0.0, 0.0]                  # winds, heading/pitch change
     return struct.pack(_F_ASIB, b"ASIB", 80, *v)
@@ -554,7 +555,9 @@ def _write_sweep(vol, sw, sweep_num, out_dir, compress, swib_pad, include_asib, 
         off = pos()
         buf += _b_ryib(sweep_num, times[i], float(az[i]), float(el[i]), params["scan_rate"])
         if include_asib:
-            buf += _b_asib(vol, float(az[i]), float(el[i]))
+            pl = getattr(sw, "platform", None)
+            buf += _b_asib(vol, float(az[i]), float(el[i]),
+                           None if not pl else (pl["ew"][i], pl["ns"][i], pl["vert"][i], pl["heading"][i]))
         for n in names:
             raw = enc[n][i]
             if compress:

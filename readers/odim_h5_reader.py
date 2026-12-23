@@ -70,9 +70,7 @@ except ImportError:
     NETCDF4_AVAILABLE = False
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Helpers
-# ──────────────────────────────────────────────────────────────────────────
 
 def _attr(group, name, default=None):
     """Read an HDF5 attribute off a netCDF4 Group/Dataset, or return default."""
@@ -162,9 +160,7 @@ def _sweep_elevations(how_grp, nrays: int, elangle: float) -> np.ndarray:
     return np.full(nrays, float(elangle), dtype="float32")
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # HDF5 open — scan for the real signature rather than assume offset 0
-# ──────────────────────────────────────────────────────────────────────────
 
 _HDF5_SIGNATURE  = b"\x89HDF\r\n\x1a\n"
 _HDF5_SCAN_BYTES = 65536  # generous headroom for vendor prefixes
@@ -213,9 +209,7 @@ def _open_hdf5(path: str):
     return netCDF4.Dataset(os.path.basename(path), memory=data, mode="r")
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Format detection
-# ──────────────────────────────────────────────────────────────────────────
 
 def is_odim_h5(path: str) -> bool:
     """
@@ -243,9 +237,7 @@ def is_odim_h5(path: str) -> bool:
         return False
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Public entry point
-# ──────────────────────────────────────────────────────────────────────────
 
 def read_odim_h5(path: str, RadarVolume=None, SweepData=None):
     """
@@ -261,7 +253,7 @@ def read_odim_h5(path: str, RadarVolume=None, SweepData=None):
         )
 
     if RadarVolume is None or SweepData is None:
-        from main import RadarVolume, SweepData  # type: ignore[assignment]
+        from gurt_core import RadarVolume, SweepData  # type: ignore[assignment]
 
     nc  = _open_hdf5(path)
     vol = RadarVolume()

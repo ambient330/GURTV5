@@ -16,14 +16,14 @@ writes a comma-delimited text file of the interpolated analytic wind field:
 Parameter file (whitespace separated, '#' starts a comment, blank lines ignored)::
 
     RADAR  lat  lon  heading  elevation_m
-    x0  dx  nx                 grid x:  start, step, number of steps (metres from the radar, east)
-    y0  dy  ny                 grid y:  start, step, number of steps (metres from the radar, north)
+    x0  dx  nx                 grid x:  start, step, number of steps (meters from the radar, east)
+    y0  dy  ny                 grid y:  start, step, number of steps (meters from the radar, north)
     t0  dt  nt                 time:    start (epoch seconds, -1 = first observation), step (s),
                                number of steps (-1 = through the last observation)
     yyyy mm dd HH MM SS  azim rang radius maxtan coretan decaytan maxrad corerad decayrad
     ...                        one line per observation (UTC), at least two
 
-``azim`` / ``rang`` give the vortex centre (degrees clockwise from north, metres), ``radius``
+``azim`` / ``rang`` give the vortex center (degrees clockwise from north, meters), ``radius``
 the radius of maximum wind (m), and for the tangential (``tan``) and radial (``rad``) wind
 profiles the maximum speed (m/s) and the exponents inside (``core``) and outside (``decay``)
 the radius of maximum wind: V(r) = Vmax * (r / radius) ** exponent. The wind is the vortex
@@ -74,7 +74,6 @@ KOUN      35.2358  -97.4619  0.0      379
 """
 
 
-# --------------------------------------------------------------------------------- backends
 def _native():
     try:
         from edit.native import native
@@ -178,7 +177,6 @@ def _py_latlon(rlat, rlon, x, y):
     return math.degrees(la), math.degrees(lo)
 
 
-# --------------------------------------------------------------------------------- parameters
 def _tokens(line):
     line = line.split("#", 1)[0]
     return line.split()
@@ -219,7 +217,6 @@ def parse_params(text):
     return {"radar": radar, "grid": grid, "times": times, "obs": np.array(obs, np.float32)}
 
 
-# --------------------------------------------------------------------------------- track smoothing
 def _loess(t, y, h, iters=2):
     """Robust local-linear (LOESS, tricube weights, bisquare robustness) smoothing of y(t) evaluated at
     the sample times. h = half-width of the window in seconds (widened to at least 6 samples)."""
@@ -252,8 +249,8 @@ def _loess(t, y, h, iters=2):
 
 def _despike(t, x, y, h, min_dev=150.0, k=4.0):
     """Boolean mask of the observations to keep: those whose position lies within max(min_dev, k robust sigma)
-    metres of a robust smooth of the track (bad detections form short runs of positions hundreds of metres to
-    kilometres off the path). Repeated until nothing more is rejected."""
+    meters of a robust smooth of the track (bad detections form short runs of positions hundreds of meters to
+    kilometers off the path). Repeated until nothing more is rejected."""
     t = np.asarray(t, float)
     keep = np.ones(len(t), bool)
     for _ in range(4):
@@ -318,10 +315,10 @@ def _track_speed(t, x, y):
 
 
 def smooth_params(params, smooth_s=60.0, max_speed=60.0):
-    """Smooth the observations of a parameter set: the centre track (x, y), the radius and the tangential /
+    """Smooth the observations of a parameter set: the center track (x, y), the radius and the tangential /
     radial maxima are fitted with a robust local-linear regression over +-smooth_s seconds, so detection
     jitter cannot make the spline track jump (the model adds the track's translation speed to the wind, so a
-    track that jumps hundreds of metres in seconds gives hundreds of m/s). 0 = no change. Returns new params
+    track that jumps hundreds of meters in seconds gives hundreds of m/s). 0 = no change. Returns new params
     plus a dict with the raw / smoothed maximum track speed."""
     if not smooth_s or smooth_s <= 0:
         return params, {"raw_max_speed": None, "max_speed": None}
@@ -361,13 +358,13 @@ def params_text(params):
 
 
 def apply_overrides(params, res=None, dt=None):
-    """Change the output grid without editing the file: res = new x and y spacing in metres (the grid
+    """Change the output grid without editing the file: res = new x and y spacing in meters (the grid
     keeps its extent, rounded to whole cells), dt = new time step in seconds. Returns new params."""
     g = dict(params["grid"])
     if res is not None:
         res = int(round(res))
         if res <= 0:
-            raise TorError("grid resolution must be a positive number of metres")
+            raise TorError("grid resolution must be a positive number of meters")
         for a, d, n in (("x0", "dx", "nx"), ("y0", "dy", "ny")):
             span = g[d] * g[n]
             g[n] = max(1, int(round(span / res)))
@@ -389,7 +386,6 @@ def load_params(path, res=None, dt=None, smooth=None):
     return apply_overrides(p, res, dt) if (res is not None or dt is not None) else p
 
 
-# --------------------------------------------------------------------------------- the model
 class TorModel:
     """Interpolated tornado track plus the analytic wind. Build with TorModel(params)."""
 
@@ -481,7 +477,6 @@ class TorModel:
         iy = int(np.rint((y - g["y0"]) / g["dy"]))
         return ix, iy, x, y
 
-    # ---- products
     def point(self, xnode, ynode):
         """[numt, 4]: tornado distance, tornado direction, wind speed, wind direction."""
         if self._nat is not None:
@@ -525,7 +520,6 @@ class TorModel:
         return int(i0), int(i1 - i0 + 1)
 
 
-# --------------------------------------------------------------------------------- text output
 def grid_header(m):
     r, g = m.radar, m.grid
     return (f"Radar: {r['name'][:8]:>8}, Lat: {r['lat']:16.6f}, Lon: {r['lon']:16.6f}, Heading: {r['head']:8.1f}, "
@@ -596,12 +590,11 @@ def render_grid(m, time=0, maxgrid=False, header=False, window=None):
     return "".join(out)
 
 
-# --------------------------------------------------------------------------------- swaths
 def swath_grid(m, time=-1, maxgrid=True, window=None):
     """The wind-speed grid as a swath dict like the box-tracking wind swath:
-    {'M': (ny, nx) m/s, 'x0', 'y0' (metres, node of the first cell), 'res_x', 'res_y' (m), 'ut' (epoch s)}.
+    {'M': (ny, nx) m/s, 'x0', 'y0' (meters, node of the first cell), 'res_x', 'res_y' (m), 'ut' (epoch s)}.
     maxgrid=True: maximum through `time` seconds (negative / beyond the end = whole period);
-    False: the wind at `time`. Row 0 is the southernmost row; cell centres sit on the grid nodes."""
+    False: the wind at `time`. Row 0 is the southernmost row; cell centers sit on the grid nodes."""
     tstep, nsteps, tsec = m.step_for(time)
     if maxgrid and window is not None:                  # (first step, number of steps)
         M = np.asarray(m.maxgrid(window[1], window[0]), np.float64)
@@ -630,7 +623,7 @@ def swath_ascii(m, path, time=-1, maxgrid=True, sensor=None, product=None, unit=
                 south_first=False, window=None):
     """Write the grid as a swath ASCII text file, the same layout GURT's box-tracking wind swath
     export uses: header lines `KEY value` (UT, XG / YG = radar lon / lat, ZG = radar elevation,
-    X0 / Y0 = grid origin in metres east / north of XG, YG, nx, ny, dx, dy, sn, pr, un), then ny
+    X0 / Y0 = grid origin in meters east / north of XG, YG, nx, ny, dx, dy, sn, pr, un), then ny
     rows of nx space-delimited values (north row first; south_first=True flips it. X0 / Y0 always locate the south-west corner of the grid).
     CRLF line endings. The file is named swath.<name> (swath_path); returns the path written."""
     path = swath_path(path)
@@ -648,7 +641,7 @@ def swath_ascii(m, path, time=-1, maxgrid=True, sensor=None, product=None, unit=
     head = [("UT", str(sw["ut"])), ("XG", f"{r['lon']:.6f}"), ("YG", f"{r['lat']:.6f}"),
             ("ZG", f"{float(r['elev']):.2f}"), ("X0", num(sw["x0"])), ("Y0", num(y0)),
             ("nx", str(nx)), ("ny", str(ny)), ("dx", num(sw["res_x"])), ("dy", num(sw["res_y"])),
-            ("sn", sensor or r["name"] or "Radar"), ("pr", product or ("vmax" if maxgrid else "v")), ("un", unit)]
+            ("sn", sensor or r["name"] or "Radar"), ("pr", product or ("vgmax" if maxgrid else "v")), ("un", unit)]
     with open(path, "w", newline="") as fh:
         for k, v in head:
             fh.write(f"{k} {v}\r\n")
@@ -657,7 +650,6 @@ def swath_ascii(m, path, time=-1, maxgrid=True, sensor=None, product=None, unit=
     return path
 
 
-# --------------------------------------------------------------------------------- folders
 def volume_time_span(vol):
     """(first, last) UTC epoch seconds covered by a loaded radar volume, from per-ray times when the
     file has them, else from the sweep / volume scan time. None when no time is known."""
@@ -745,6 +737,11 @@ def scan_folder(folder, glob="*", loader=None, progress=None):
         out.append((p, sp))
         if progress:
             progress(i + 1, len(paths), p)
+        try:
+            import gurt_progress as _gp
+            _gp.check()                                  # Ctrl+C / the in-app stop between files
+        except ImportError:
+            pass
     return out
 
 
@@ -768,26 +765,33 @@ def run_folder(params_path, folder, out_path, glob="*", swath=True, time_offset=
     return {"output": out_path, "first_step": first, "nsteps": n, "start": t_a, "end": t_b, "used": used, "skipped": skipped}
 
 
-# --------------------------------------------------------------------------------- from tracking
 def params_from_track(dets, radar, res=100, margin_m=None, core_tan=1.0, decay_tan=-0.6, radial_frac=0.0,
-                      core_rad=1.0, decay_rad=-0.6, min_spacing_s=0.0, track_ids=None, track=None, smooth_s=60.0, max_speed=60.0):
+                      core_rad=1.0, decay_rad=-0.6, min_spacing_s=0.0, track_ids=None, track=None, smooth_s=60.0, max_speed=60.0, use_fit=True,
+                      match_vgmax=False):
     """Build a tormodel parameter file (text) from GURT vortex detections (box tracking / detection).
 
     dets: detection dicts (keys time, lat, lon, diameter_m, delta_v or min_vel / max_vel);
     radar: {"name", "lat", "lon", "elev"} = the fixed radar point the model is referenced to;
     track_ids / track: keep only the detections of that track id. One observation per detection, in time order:
       position  = the detection's gate lat / lon as azimuth (deg) and range (m) from `radar`;
-      radius    = half of the couplet diameter (m);
-      maxtan    = half of the couplet delta-V (m/s) (ground-relative translation is part of the track);
+      radius    = half of the couplet diameter (m); with use_fit the detection's fitted RMW (rmw_m);
+      maxtan    = half of the couplet delta-V (m/s) (ground-relative translation is part of the track); with use_fit
+                  half the aspect-adjusted delta-V (dv_adj, Wurman et al. 2021), so the model's maximum ground wind
+                  (maxgrid / swath) is the Vgmax estimate;
       maxrad    = radial_frac * maxtan (negative = inflow; 0 = purely tangential);
       exponents = core_tan / decay_tan and core_rad / decay_rad (solid-body core, decay outside).
     Detections without a usable time / position / size are skipped, as are those closer than
     `min_spacing_s` to the previous kept one; equal times keep the largest delta-V. The output grid
-    covers the track plus `margin_m` (default 3 x the largest radius, at least 1 km) at `res` metres.
+    covers the track plus `margin_m` (default 3 x the largest radius, at least 1 km) at `res` meters.
     smooth_s: the track, radius and wind are smoothed over +-smooth_s seconds (robust local-linear fit) because
-    raw detections jitter by hundreds of metres, which the model would add to the wind as translation speed;
+    raw detections jitter by hundreds of meters, which the model would add to the wind as translation speed;
     0 = use the raw detections. Detections far off the track are dropped, and the track is cut at any jump faster
-    than max_speed m/s (a mislinked detection), keeping the longest continuous part. Returns (text, info dict) (info has raw_max_speed / max_speed in m/s)."""
+    than max_speed m/s (a mislinked detection), keeping the longest continuous part.
+    match_vgmax (needs smoothing and the detections' vgmax): the model adds the track's translation speed to the
+    tangential wind, so its peak ground wind is maxtan + the speed of the smoothed track. With this option maxtan is
+    set to the smoothed Vgmax minus that same track speed, so the model's peak equals the smoothed Vgmax by
+    construction (kept between 0.5 and 1.6 times the dV/2 value, so a bad Vgmax cannot make an absurd vortex).
+    Returns (text, info dict) (info has raw_max_speed / max_speed in m/s)."""
     rows = []
     for i, d in enumerate(dets):
         if track is not None and track_ids is not None and track_ids[i] != track:
@@ -804,8 +808,16 @@ def params_from_track(dets, radar, res=100, margin_m=None, core_tan=1.0, decay_t
         if not (np.isfinite(t) and t > 1.0e8 and np.isfinite(lat) and np.isfinite(lon)
                 and np.isfinite(dv) and np.isfinite(diam)) or diam <= 0 or dv <= 0:
             continue
+        if use_fit:
+            rmw, dva = d.get("rmw_m"), d.get("dv_adj")
+            if rmw is not None and np.isfinite(rmw) and rmw > 0:
+                diam = 2.0 * float(rmw)
+            if dva is not None and np.isfinite(dva) and dva > 0:
+                dv = float(dva)
         x, y = _py_cart_ll(radar["lat"], radar["lon"], lat, lon)
-        rows.append((int(round(t)), x, y, 0.5 * diam, 0.5 * dv))
+        vgm = d.get("vgmax")
+        vgm = float(vgm) if vgm is not None and np.isfinite(vgm) and float(vgm) > 0 else float("nan")
+        rows.append((int(round(t)), x, y, 0.5 * diam, 0.5 * dv, vgm))
     if not rows:
         raise TorError("no usable detections (need a UTC time, position, couplet diameter and delta-V; "
                        "times before 1973 are treated as missing - detections made with an older GURT build carry seconds since the sweep "
@@ -824,6 +836,7 @@ def params_from_track(dets, radar, res=100, margin_m=None, core_tan=1.0, decay_t
     sp_raw = float(_track_speed(tt, [r[1] for r in kept], [r[2] for r in kept]).max())
     sp_new = sp_raw
     n_drop = 0
+    n_match = 0
     if smooth_s and smooth_s > 0:
         keep = _select(tt - tt[0], [r[1] for r in kept], [r[2] for r in kept], smooth_s, max_speed)
         n_drop = int((~keep).sum())
@@ -834,11 +847,19 @@ def params_from_track(dets, radar, res=100, margin_m=None, core_tan=1.0, decay_t
         xs_, ys_ = _loess(t0_, [r[1] for r in kept], smooth_s), _loess(t0_, [r[2] for r in kept], smooth_s)
         rad_ = np.maximum(_loess(t0_, [r[3] for r in kept], smooth_s), 1.0)
         vt_ = np.maximum(_loess(t0_, [r[4] for r in kept], smooth_s), 0.0)
+        vgs_ = np.array([r[5] for r in kept], float)
+        if match_vgmax and np.isfinite(vgs_).sum() >= 3:
+            good = np.isfinite(vgs_)
+            vg_s = np.interp(t0_, t0_[good], _loess(t0_[good], vgs_[good], smooth_s))
+            vtrk = np.hypot(np.gradient(np.asarray(xs_), t0_), np.gradient(np.asarray(ys_), t0_))
+            new = np.clip(vg_s - vtrk, 0.5 * vt_, 1.6 * vt_)
+            n_match = int(np.sum(np.abs(new - vt_) > 0.05))
+            vt_ = new
         kept = [(r[0], float(xs_[i]), float(ys_[i]), float(rad_[i]), float(vt_[i])) for i, r in enumerate(kept)]
         sp_new = float(_track_speed(tt, xs_, ys_).max())
     res = int(round(res))
     if res <= 0:
-        raise TorError("grid resolution must be a positive number of metres")
+        raise TorError("grid resolution must be a positive number of meters")
     rmax = max(r[3] for r in kept)
     mg = max(1000.0, 3.0 * rmax) if margin_m is None else float(margin_m)
     xs, ys = [r[1] for r in kept], [r[2] for r in kept]
@@ -852,7 +873,7 @@ def params_from_track(dets, radar, res=100, margin_m=None, core_tan=1.0, decay_t
            "# x0 dx nx", f"{x0} {res} {nx}", "# y0 dy ny", f"{y0} {res} {ny}",
            "# t0 (-1 = first obs) dt nt (-1 = last obs)", "-1 1 -1",
            "# yyyy mm dd HH MM SS  azim  rang  radius  maxtan  coretan  decaytan  maxrad  corerad  decayrad"]
-    for t, x, y, rad, vt in kept:
+    for t, x, y, rad, vt, *_ in kept:
         az, rg = _py_polar_xy(x, y)
         tm = datetime.fromtimestamp(t, timezone.utc)
         out.append("%04d %02d %02d %02d %02d %02d  %.3f %.1f %.1f %.2f %.2f %.2f %.2f %.2f %.2f" % (
@@ -860,7 +881,7 @@ def params_from_track(dets, radar, res=100, margin_m=None, core_tan=1.0, decay_t
             radial_frac * vt, core_rad, decay_rad))
     info = {"n": len(kept), "start": kept[0][0], "end": kept[-1][0], "nx": nx, "ny": ny, "res": res,
             "x_range": (x0, x1), "y_range": (y0, y1), "skipped": len(dets) - len(kept),
-            "raw_max_speed": sp_raw, "max_speed": sp_new, "dropped": n_drop}
+            "raw_max_speed": sp_raw, "max_speed": sp_new, "dropped": n_drop, "vgmax_matched": n_match}
     return "\n".join(out) + "\n", info
 
 
@@ -900,7 +921,6 @@ def run(params_path, mode, out_path=None, **kw):
     return text
 
 
-# --------------------------------------------------------------------------------- command line
 def add_arguments(ap):
     ap.add_argument("params", help="tormodel parameter file (see `tormodel --example`)")
     mode = ap.add_mutually_exclusive_group()          # one is required unless --write-params
@@ -953,14 +973,21 @@ def run_args(a):
         if a.point or a.grid:
             print("error: --folder computes the maximum wind: use --maxgrid", file=sys.stderr)
             return 1
+        import gurt_progress as _gp
         try:
             r = run_folder(a.params, a.folder, a.output, a.glob, a.swath, a.time_offset, header=a.header,
                            sensor=a.sensor, product=a.product, fill=a.fill, south_first=a.south_first, res=a.res, dt=a.dt, smooth=a.smooth,
-                           progress=lambda i, n, p: print(f"\r[{i}/{n}] {os.path.basename(p)}", end="", file=sys.stderr))
+                           progress=lambda i, n, p: _gp.counter(i, n, sys.stderr))
+        except KeyboardInterrupt:
+            _gp.end(sys.stderr)
+            print("Stopped. Nothing was written.", file=sys.stderr)
+            return 130
         except (TorError, OSError) as e:
-            print(f"\nerror: {e}", file=sys.stderr)
+            _gp.end(sys.stderr)
+            print(f"error: {e}", file=sys.stderr)
             return 1
-        print(f"\nwrote {r['output']}: maximum over {r['nsteps']} step(s) "
+        _gp.end(sys.stderr)
+        print(f"wrote {r['output']}: maximum over {r['nsteps']} step(s) "
               f"({datetime.fromtimestamp(r['start'], timezone.utc):%H:%M:%S}-"
               f"{datetime.fromtimestamp(r['end'], timezone.utc):%H:%M:%S} UTC), {len(r['used'])} file(s) used, "
               f"{len(r['skipped'])} skipped", file=sys.stderr)

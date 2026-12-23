@@ -38,34 +38,45 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 import numpy as np
+import re
 
+_NC_IMPORT_ERROR = ""
 try:
     import netCDF4
     NETCDF4_AVAILABLE = True
-except ImportError:
+except Exception as _e:        # ImportError, or a DLL that failed to load (common in frozen builds)
     NETCDF4_AVAILABLE = False
+    _NC_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Helpers
-# ──────────────────────────────────────────────────────────────────────────
+
+_DT_RE = re.compile(
+    r"(\d{4})-?(\d{2})-?(\d{2})"
+    r"(?:[T ](\d{1,2}):?(\d{2})(?::?(\d{2})(?:\.(\d+))?)?)?"
+    r"(?:\s*(?:UTC|GMT|Z)?\s*([+-])(\d{1,2}):?(\d{2}))?"
+)
 
 def _parse_datetime(s: str) -> Optional[datetime]:
-    """Try several ISO-8601 / CF-like datetime strings."""
+    """Parse ISO-8601 / CF-style strings, with optional fractional seconds and a +hh:mm / -hhmm offset (returned as UTC)."""
     if not s:
         return None
-    s = str(s).strip().rstrip("Z").strip()
-    for fmt in (
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y%m%dT%H%M%S",
-        "%Y-%m-%dT%H:%M:%S.%f",
-    ):
-        try:
-            return datetime.strptime(s, fmt)
-        except ValueError:
-            continue
-    return None
+    m = _DT_RE.search(str(s))
+    if not m:
+        return None
+    y, mo, d, h, mi, sec, frac, sign, oh, om = m.groups()
+    try:
+        dt = datetime(
+            int(y), int(mo), int(d),
+            int(h or 0), int(mi or 0), int(sec or 0),
+            int((frac or "0")[:6].ljust(6, "0")),
+        )
+    except ValueError:
+        return None
+    if oh is not None:
+        off = timedelta(hours=int(oh), minutes=int(om))
+        dt -= -off if sign == "-" else off
+    return dt
 
 
 def _nc_scalar(nc, name: str) -> Optional[float]:
@@ -142,9 +153,7 @@ def _decode_char_strings(raw_var) -> list[str]:
     return out
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Public entry point
-# ──────────────────────────────────────────────────────────────────────────
 
 def read_cfradial(path: str, RadarVolume=None, SweepData=None):
     """
@@ -167,16 +176,16 @@ def read_cfradial(path: str, RadarVolume=None, SweepData=None):
     if not NETCDF4_AVAILABLE:
         raise RuntimeError(
             "netCDF4 is required to read CFRadial files (pip install netCDF4)."
+            + (f"\nImport failed with: {_NC_IMPORT_ERROR}" if _NC_IMPORT_ERROR else "")
         )
 
     # Import data model from main unless caller provided them
     if RadarVolume is None or SweepData is None:
-        from main import RadarVolume, SweepData  # type: ignore[assignment]
+        from gurt_core import RadarVolume, SweepData  # type: ignore[assignment]
 
     nc  = netCDF4.Dataset(path, "r")
     vol = RadarVolume()
 
-    # ── Site metadata ──────────────────────────────────────────────────────
     vol.radar_name = (
         str(getattr(nc, "instrument_name", "") or "").strip()
         or str(getattr(nc, "site_name",        "") or "").strip()
@@ -186,7 +195,6 @@ def read_cfradial(path: str, RadarVolume=None, SweepData=None):
     vol.longitude = _nc_scalar(nc, "longitude") or 0.0
     vol.altitude  = _nc_scalar(nc, "altitude")  or 0.0
 
-    # ── Base time (ordered preference) ────────────────────────────────────
     base_dt: Optional[datetime] = None
 
     # 1. time variable units  ("seconds since …")
@@ -210,7 +218,6 @@ def read_cfradial(path: str, RadarVolume=None, SweepData=None):
 
     vol.scan_time = base_dt
 
-    # ── Shared geometry variables ──────────────────────────────────────────
     if "time" not in nc.variables:
         nc.close()
         raise ValueError(f"CFRadial file has no 'time' variable: {path}")
@@ -219,6 +226,11 @@ def read_cfradial(path: str, RadarVolume=None, SweepData=None):
     azimuth      = np.asarray(nc.variables["azimuth"][:],   dtype="float32")
     elevation    = np.asarray(nc.variables["elevation"][:], dtype="float32")
     ranges       = np.asarray(nc.variables["range"][:],     dtype="float32")
+    # Some files (DOW) store 'range' per ray, (time, range), because the gate spacing changes between sweeps. Keep the
+    # per-ray table, use one row per sweep below, and do not mistake the table itself for a data field.
+    ranges_ray = ranges if ranges.ndim == 2 else None
+    if ranges_ray is not None:
+        ranges = ranges_ray[0]
     start_idxs   = np.asarray(nc.variables["sweep_start_ray_index"][:], dtype=int)
     end_idxs     = np.asarray(nc.variables["sweep_end_ray_index"][:],   dtype=int)
     fixed_angles = np.asarray(nc.variables["fixed_angle"][:],           dtype="float32")
@@ -226,21 +238,18 @@ def read_cfradial(path: str, RadarVolume=None, SweepData=None):
     nrays_total = len(azimuth)
     ngates      = len(ranges)
 
-    # ── Sweep mode strings ────────────────────────────────────────────────
     sweep_modes: list[str] = []
     if "sweep_mode" in nc.variables:
         sweep_modes = [
             s.strip().lower() for s in _decode_char_strings(nc.variables["sweep_mode"])
         ]
 
-    # ── Field names: 2-D (nrays_total × ngates) variables ─────────────────
     field_names = [
         v for v, var in nc.variables.items()
-        if var.ndim == 2 and var.shape == (nrays_total, ngates)
+        if var.ndim == 2 and var.shape == (nrays_total, ngates) and v != "range"
     ]
     vol.field_names = field_names
 
-    # ── Instrument parameters ─────────────────────────────────────────────
     vol.instrument_parameters = {}
     for ip_key in ("nyquist_velocity", "prt", "prt_ratio", "frequency"):
         v = _nc_median_positive(nc, ip_key)
@@ -250,7 +259,6 @@ def read_cfradial(path: str, RadarVolume=None, SweepData=None):
                 "data": np.array([v], dtype=dtype)
             }
 
-    # ── Per-sweep extraction ───────────────────────────────────────────────
     for si in range(len(start_idxs)):
         s = int(start_idxs[si])
         e = int(end_idxs[si])
@@ -261,6 +269,11 @@ def read_cfradial(path: str, RadarVolume=None, SweepData=None):
         sw.azimuth     = azimuth[s : e + 1]
         sw.elevation   = elevation[s : e + 1]
         sw.ranges      = ranges
+        if ranges_ray is not None:
+            # one gate table per sweep: the first ray's (the table is constant within a sweep; if it ever is not, say so)
+            sw.ranges = np.array(ranges_ray[s], dtype="float32")
+            if e > s and not np.allclose(ranges_ray[s : e + 1], sw.ranges[None, :], atol=0.5):
+                sw.ranges_vary_within_sweep = True
 
         # RHI detection from sweep_mode variable
         mode_str = sweep_modes[si] if si < len(sweep_modes) else ""
@@ -275,12 +288,12 @@ def read_cfradial(path: str, RadarVolume=None, SweepData=None):
         # Field data
         for fname in field_names:
             raw = nc.variables[fname][s : e + 1, :]
-            arr = (
-                raw.filled(np.nan)
-                if hasattr(raw, "filled")
-                else np.asarray(raw, dtype="float32")
-            )
-            sw.fields[fname] = np.ma.masked_invalid(arr.astype("float32"))
+            if np.ma.isMaskedArray(raw):
+                arr = np.ma.filled(raw.astype("float32"), np.nan)
+            else:
+                arr = np.asarray(raw, dtype="float32")
+            # same result as np.ma.masked_invalid(arr) without its extra copies and mask checks
+            sw.fields[fname] = np.ma.MaskedArray(arr, mask=~np.isfinite(arr), copy=False)
 
         vol.sweeps.append(sw)
 

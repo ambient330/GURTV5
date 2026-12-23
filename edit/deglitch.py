@@ -4,7 +4,7 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""
+"""GURT-edit
 Python translation of `deglitch_parm` (qualitycontrol.c) for use with Py-ART
 radar objects.
 
@@ -39,7 +39,11 @@ nyquist_long, and nyquist_extended straight from the radar object.
 
 import numpy as np
 from fractions import Fraction
-from numba import njit
+try:
+    from numba import njit
+except ImportError:                      # libgurt does the work; plain Python as last resort
+    def njit(*a, **k):
+        return a[0] if a and callable(a[0]) else (lambda f: f)
 
 TOLERANCE = 1e-5
 
@@ -58,7 +62,6 @@ def compute_stagger_nyquist(radar):
     """
     ip = radar.instrument_parameters or {}
 
-    # --- wavelength ---
     wavelength_cm = 3.2  # fallback, matches detect_stagger.py
     if 'frequency' in ip:
         freq_hz = float(np.asarray(ip['frequency']['data']).flat[0])
@@ -66,14 +69,12 @@ def compute_stagger_nyquist(radar):
             wavelength_cm = (3e8 / freq_hz) * 100.0
     wl_m = wavelength_cm / 100.0
 
-    # --- PRT ---
     if 'prt' not in ip:
         raise ValueError("No 'prt' found in radar.instrument_parameters.")
     prt = np.ma.filled(ip['prt']['data'], np.nan).astype(np.float64)
 
     result = {'wavelength_m': wl_m, 'prt': prt}
 
-    # --- stagger ratio ---
     if 'prt_ratio' not in ip:
         nyq = float(np.nanmedian(wl_m / (4.0 * prt)))
         result.update(is_staggered=False, m_stag=1, n_stag=1,
@@ -233,7 +234,6 @@ def gap_fill(masked_array, orig_mask=None, n_neighbors=3, method='median',
                           method == 'median', int(n_passes))
 
     return np.ma.masked_where(np.abs(out - bad_val) <= TOLERANCE, out)
-
 
 
 @njit(cache=True)
@@ -631,8 +631,6 @@ def deglitch_field_staggered(radar, field_name, prt1_field, prt2_field,
                            n_passes=gap_fill_n_passes)
 
     return result
-
-
 
 
 def add_deglitched_field(radar, field_name, new_field_name=None, **kwargs):

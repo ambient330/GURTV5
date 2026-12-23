@@ -4,7 +4,7 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""DREADER vortex detection, isolation and tracking (extractor modes 10-12) for GURT.
+"""GURT-view: DREADER vortex detection, isolation and tracking (extractor modes 10-12) for GURT.
 
 Ported from the DREADER C source (`detect_center`, `isolate_center`,
 `track_center` in algorithms.c; `calc_percentile`, `calc_median`,
@@ -24,7 +24,7 @@ track_vortices   per vortex: horizontal translation (linear-spline path,
                  vortex axis between successive sweeps.
 
 Deviations from the C code, all so the port behaves on real GURT data:
-  * Rays are ordered by azimuth and neighbours wrap around 360 deg for full
+  * Rays are ordered by azimuth and neighbors wrap around 360 deg for full
     circles (the C code works on array indices and cannot pair across the seam).
   * The search box uses an azimuth window instead of ray indices, so a box that
     straddles the seam is not turned into "every ray in between".
@@ -49,7 +49,6 @@ MINLOCS = 4          # min observations in a layer to compute a translation
 MAXTRAN = 25.0       # translation speeds at or above this are discarded (m/s)
 
 
-# ───────────────────────────────────────────────────────────── small helpers
 def _wrap180(a):
     return (np.asarray(a, float) + 180.0) % 360.0 - 180.0
 
@@ -111,7 +110,6 @@ def calc_greatcirc(lat0, lon0, lat1, lon1):
     return dist, ang
 
 
-# ───────────────────────────────────────────────────────────── detection
 def _geo(az_deg, el_deg):
     """Per-ray direction cosines (x east, y north, z up) of a unit slant range."""
     a, e = np.radians(az_deg), np.radians(el_deg)
@@ -212,7 +210,6 @@ def _prep(sweep, field):
         circ=bool(gaps.max() <= 3.0 * med_gap), med_gap=med_gap, geo=_geo(az, el))
 
 
-# ───────────────────────────────────────────────────────────── azimuthal shear
 def azimuthal_shear(P, rays, gates, radius_m=1000.0):
     """Local linear least-squares azimuthal shear (1/s) at the given rays x gates.
 
@@ -296,7 +293,6 @@ def _polarity_score(az, polarity):
     return np.abs(az)
 
 
-# ───────────────────────────────────────────────────────────── characterization
 def _characterize(P, ray0, gate0, maxdv, chord, shear, kk, extremapct, skip,
                   file_id, sweep_index, radar_lat, radar_lon, vol):
     """DREADER's refinement of one candidate couplet into a detection dict.
@@ -370,7 +366,189 @@ def _characterize(P, ray0, gate0, maxdv, chord, shear, kk, extremapct, skip,
         "azshear": float("nan"), "seed": False, "box": None,
         "_ray": cr, "_gate": cg,
     }
+    fit = fit_rmw(P, (det["x_km"], det["y_km"]))
+    if fit:
+        det.update(fit)
     return det, rays, gates
+
+
+FIT_RADIUS_KM = 1.0        # patch radius for the RMW fit: the same default as the axisymmetric patch's radius setting
+
+
+def fit_rmw(P, center_km, radius_km=None):
+    """Per-scan radius of maximum wind, fitted exactly the way the axisymmetric patch does it (dreader_modes._patch_py).
+
+    Within the circle of radius *radius_km* (default FIT_RADIUS_KM, the axisymmetric patch's default) around the
+    detection center, the inbound extreme is the most negative gate and the outbound extreme the most positive one.
+    The circle is drawn through those two gates with its center at their midpoint: diameter = their separation,
+    RMW = half of it. So a detection's fit and an axisymmetric patch run with the same center and radius agree.
+    Returns a dict (rmw_m, fit_diam_m, fit_x_km, fit_y_km, ext_min, ext_max, n_fit) or None."""
+    R = float(radius_km or FIT_RADIUS_KM)
+    xc, yc = float(center_km[0]), float(center_km[1])
+    rc = math.hypot(xc, yc)
+    rkm = np.asarray(P.rng, float) / 1000.0
+    gate_ok = np.abs(rkm - rc) <= R + 0.5
+    azall = np.asarray(P.az, float) % 360.0
+    if rc <= R:
+        ray_ok = np.ones(len(azall), bool)
+    else:
+        lim = math.degrees(math.asin(min(1.0, (R + 0.5) / rc))) + 1.0
+        bc = math.degrees(math.atan2(xc, yc)) % 360.0
+        ray_ok = np.abs((azall - bc + 180.0) % 360.0 - 180.0) <= lim
+    if gate_ok.sum() < 2 or ray_ok.sum() < 2:
+        return None
+    box = np.asarray(P.V, float)[np.ix_(ray_ok, gate_ok)]
+    az = np.radians(azall[ray_ok])
+    X, Y = np.outer(np.sin(az), rkm[gate_ok]), np.outer(np.cos(az), rkm[gate_ok])
+    m = np.isfinite(box) & (np.hypot(X - xc, Y - yc) <= R)
+    if m.sum() < 2:
+        return None
+    idx = np.flatnonzero(m.ravel())
+    vals = box.ravel()[idx]
+    i_lo, i_hi = idx[int(np.argmin(vals))], idx[int(np.argmax(vals))]
+    v_lo, v_hi = float(box.ravel()[i_lo]), float(box.ravel()[i_hi])
+    if v_lo >= 0.0 or v_hi <= 0.0:
+        return None
+    d_km = math.hypot(X.ravel()[i_hi] - X.ravel()[i_lo], Y.ravel()[i_hi] - Y.ravel()[i_lo])
+    if d_km <= 0.0:
+        return None
+    return {"rmw_m": 500.0 * d_km, "fit_diam_m": 1000.0 * d_km,
+            "fit_x_km": 0.5 * (X.ravel()[i_lo] + X.ravel()[i_hi]), "fit_y_km": 0.5 * (Y.ravel()[i_lo] + Y.ravel()[i_hi]),
+            "ext_min": v_lo, "ext_max": v_hi, "n_fit": int(m.sum()),
+            "lo_xy": (float(X.ravel()[i_lo]), float(Y.ravel()[i_lo])),
+            "hi_xy": (float(X.ravel()[i_hi]), float(Y.ravel()[i_hi]))}
+
+
+def detect_at_point(sweep, field, center_km, radar_lat, radar_lon, radius_km=None,
+                    file_id="", sweep_index=0, vol=None, why=None, azshear_radius_m=500.0):
+    """Manual-mode detection: the user has clicked the vortex center, so no search is needed.
+
+    The click (x, y km, radar-relative) is snapped to the nearest gate and used as the detection center; the vortex
+    is then characterized with the axisymmetric patch's rule (fit_rmw: extreme gates inside the circle, RMW = half
+    their separation). Returns a detection dict shaped like detect_in_box's, or None (reason appended to *why*)."""
+    def no(msg):
+        if why is not None:
+            why.append(msg)
+        return None
+
+    P = _prep(sweep, field)
+    if P is None:
+        return no("the sweep has no usable data for this field")
+    x, y = float(center_km[0]), float(center_km[1])
+    r_m = math.hypot(x, y) * 1000.0
+    if r_m < float(P.rng[0]) or r_m > float(P.rng[-1]) + 1.0:
+        return no("the click is outside the radar's range coverage")
+    cg = int(np.argmin(np.abs(P.rng - r_m)))
+    cr = int(np.argmin(np.abs(_wrap180(P.az - math.degrees(math.atan2(x, y)) % 360.0))))
+    fit = fit_rmw(P, (x, y), radius_km)
+    if not fit:
+        return no("no inbound / outbound pair around the click (need gates with both negative and positive velocity "
+                  "inside the fit circle; check the field, the fit radius, and that the velocity is unfolded)")
+    return _det_from_fit(P, field, fit, cr, cg, radar_lat, radar_lon, file_id, sweep_index, vol, azshear_radius_m)
+
+
+def detect_from_gates(sweep, field, p1_km, p2_km, radar_lat, radar_lon, file_id="", sweep_index=0, vol=None,
+                      why=None, azshear_radius_m=500.0):
+    """Manual two-gate detection: the user picked the inbound and the outbound gate themselves (either order).
+
+    Each pick (x, y km, radar-relative) is snapped to the nearest gate. Those two gates ARE the fit: the vortex center
+    is their midpoint, the diameter their separation (RMW = half of it), exactly the rule fit_rmw applies to the
+    extreme gates it finds on its own. Returns a detection dict like detect_at_point's, or None (reason in *why*)."""
+    def no(msg):
+        if why is not None:
+            why.append(msg)
+        return None
+
+    P = _prep(sweep, field)
+    if P is None:
+        return no("the sweep has no usable data for this field")
+    snapped = []
+    for (x, y) in (p1_km, p2_km):
+        r_m = math.hypot(float(x), float(y)) * 1000.0
+        if r_m < float(P.rng[0]) or r_m > float(P.rng[-1]) + 1.0:
+            return no("a pick is outside the radar's range coverage")
+        g = int(np.argmin(np.abs(P.rng - r_m)))
+        r = int(np.argmin(np.abs(_wrap180(P.az - math.degrees(math.atan2(float(x), float(y))) % 360.0))))
+        v = float(np.asarray(P.V, float)[r, g])
+        if not np.isfinite(v):
+            return no("a picked gate has no data (pick two gates that are colored)")
+        a = math.radians(float(P.az[r]))
+        snapped.append((r, g, v, float(P.rng[g]) / 1000.0 * math.sin(a), float(P.rng[g]) / 1000.0 * math.cos(a)))
+    lo_i = 0 if snapped[0][2] <= snapped[1][2] else 1
+    lo, hi = snapped[lo_i], snapped[1 - lo_i]
+    if not (lo[2] < 0.0 < hi[2]):
+        return no("the two gates must be an inbound (negative) and an outbound (positive) velocity "
+                  f"(got {lo[2]:.1f} and {hi[2]:.1f} m/s)")
+    d_km = math.hypot(hi[3] - lo[3], hi[4] - lo[4])
+    if d_km <= 0.0:
+        return no("the two picks are the same gate")
+    fit = {"rmw_m": 500.0 * d_km, "fit_diam_m": 1000.0 * d_km, "fit_x_km": 0.5 * (lo[3] + hi[3]),
+           "fit_y_km": 0.5 * (lo[4] + hi[4]), "ext_min": lo[2], "ext_max": hi[2], "n_fit": 2,
+           "lo_xy": (lo[3], lo[4]), "hi_xy": (hi[3], hi[4])}
+    cx, cy = fit["fit_x_km"], fit["fit_y_km"]
+    rc = math.hypot(cx, cy) * 1000.0
+    cg = int(np.argmin(np.abs(P.rng - rc)))
+    cr = int(np.argmin(np.abs(_wrap180(P.az - math.degrees(math.atan2(cx, cy)) % 360.0))))
+    return _det_from_fit(P, field, fit, cr, cg, radar_lat, radar_lon, file_id, sweep_index, vol, azshear_radius_m)
+
+
+def _det_from_fit(P, field, fit, cr, cg, radar_lat, radar_lon, file_id, sweep_index, vol, azshear_radius_m):
+    lo, hi = fit["lo_xy"], fit["hi_xy"]
+    az_lo, az_hi = math.degrees(math.atan2(*lo)) % 360.0, math.degrees(math.atan2(*hi)) % 360.0
+    r_lo, r_hi = math.hypot(*lo) * 1000.0, math.hypot(*hi) * 1000.0
+    el_c = float(P.el[cr])
+    h, vd = _beam_geometry(float(P.rng[cg]), el_c)
+    az_c = float(P.az[cr])
+    lat, lon = calc_latlon(float(P.rng[cg]), az_c, el_c, radar_lat, radar_lon)
+    dv = fit["ext_max"] - fit["ext_min"]
+    det = {
+        "file": file_id, "sweep": sweep_index, "field": field, "time": _unix(P.sweep, vol, int(P.order[cr])),
+        "azimuth": az_c, "elevation": el_c, "range_m": float(P.rng[cg]),
+        "hdist_m": h, "vdist_m": vd, "lat": lat, "lon": lon,
+        "x_km": float(P.rng[cg]) / 1000.0 * math.sin(math.radians(az_c)),
+        "y_km": float(P.rng[cg]) / 1000.0 * math.cos(math.radians(az_c)),
+        "init_min": fit["ext_min"], "init_min_az": az_lo, "init_min_rng": r_lo,
+        "init_max": fit["ext_max"], "init_max_az": az_hi, "init_max_rng": r_hi,
+        "delta_v": dv, "diameter_m": fit["fit_diam_m"], "shear": dv / max(fit["fit_diam_m"], 1.0),
+        "first_az": az_c, "first_rng": float(P.rng[cg]),
+        "min_pct": 0.0, "min_vel": fit["ext_min"], "n_min": 1,
+        "med_min_az": az_lo, "med_min_rng": r_lo,
+        "max_pct": 100.0, "max_vel": fit["ext_max"], "n_max": 1,
+        "med_max_az": az_hi, "med_max_rng": r_hi,
+        "n_total": 2, "azshear": float("nan"), "seed": False, "box": None, "manual": True,
+        "_ray": cr, "_gate": cg,
+    }
+    det.update({k: v for k, v in fit.items() if k not in ("lo_xy", "hi_xy")})
+    det["azshear"] = _center_azshear(P, det, azshear_radius_m, "Either")
+    return det
+
+
+def finalize_vgmax(dets, beamwidth_deg=1.0, fold=None):
+    """Wurman et al. 2021 quantities for tracked detections (call after track_vortices).
+
+    Writes into each detection: rmw_m (the fitted one, else half the couplet diameter), fit_diam_m, w21_ar
+    (aspect-correction factor, capped 1.086), ar (resolution aspect ratio AR = 2 RMW / beam width = Xd/B; Wurman
+    et al. call AR >= 4 'Tier 1', well resolved), dv_adj (adjusted extrema difference), vda, vp (m/s, the track motion),
+    theta_deg (between the motion and the beam) and vgmax = vda + vp * (1 - cos theta)."""
+    from dreader_modes import w21_block
+    for d in dets:
+        diam = d.get("fit_diam_m")
+        if diam is None or not np.isfinite(diam):
+            diam = float(d["diameter_m"])
+        d.setdefault("rmw_m", 0.5 * diam)
+        d.setdefault("fit_diam_m", diam)
+        lo = d.get("ext_min", d.get("min_vel"))
+        hi = d.get("ext_max", d.get("max_vel"))
+        if lo is None or hi is None or not (np.isfinite(lo) and np.isfinite(hi)):
+            continue
+        vp = float(d.get("trans_speed", 0.0) or 0.0)
+        w = w21_block(float(lo), float(hi), beamwidth_deg, d["range_m"] / 1000.0, diam / 1000.0,
+                      float(d["azimuth"]), vp, float(d.get("trans_dir", 0.0) or 0.0), fold)
+        beam_km = d["range_m"] / 1000.0 * np.deg2rad(beamwidth_deg)
+        d.update({"ar": (diam / 1000.0) / beam_km if beam_km > 0 else float("nan"),
+                  "w21_ar": w["aspect_corr"], "dv_adj": w["delta_v"], "vda": w["vda"], "vp": vp,
+                  "theta_deg": w["theta_deg"], "vgmax": w["vgmax"]})
+    return dets
 
 
 def couplet_sign(det):
@@ -470,7 +648,6 @@ def detect_vortices(sweep, field, radar_lat, radar_lon, maxdiam_m=2000.0, mindel
     return out
 
 
-# ───────────────────────────────────────────────────────────── boxed detection
 CRITERIA = ("AzShear + dV", "AzShear", "dV (DREADER)")
 
 
@@ -564,7 +741,6 @@ def detect_in_box(sweep, field, box_km, radar_lat, radar_lon, criterion="AzShear
     return det
 
 
-# ───────────────────────────────────────────────────────────── following a boxed vortex
 def latlon_to_xy_km(lat, lon, ref_lat, ref_lon):
     return ((lon - ref_lon) * 111.32 * math.cos(math.radians(ref_lat)), (lat - ref_lat) * 111.19)
 
@@ -632,10 +808,6 @@ class BoxFollower:
         return self.misses > self.max_misses
 
 
-# ───────────────────────────────────────────────────────────── wind swath
-
-
-
 class WindSwath:
     """Maximum smoothed Doppler velocity magnitude |V| seen at each point along a track.
 
@@ -652,9 +824,10 @@ class WindSwath:
         self.smooth_m = smooth_m
         self.x, self.y, self.v = [], [], []
         self.gate_m = []
+        self.az, self.det = [], []
         self.n_sweeps = 0
 
-    def add(self, sweep, field, box_km, radar_lat, radar_lon):
+    def add(self, sweep, field, box_km, radar_lat, radar_lon, det=None):
         P = _prep(sweep, field)
         if P is None:
             return 0
@@ -687,15 +860,37 @@ class WindSwath:
         self.x.append(X[sel] + ox)
         self.y.append(Y[sel] + oy)
         self.v.append(S[sel])
+        self.az.append(np.degrees(np.arctan2(X[sel], Y[sel])) % 360.0)
+        self.det.append(det)
         self.gate_m.append(dr)
         self.n_sweeps += 1
         return int(sel.sum())
 
-    def grid(self, res_m=100.0):
-        """Rasterize to {'M': (ny, nx) array (NaN = no data), 'x0', 'y0' (km), 'res_km'}."""
+    def vgmax_values(self):
+        """Per-cell Vgmax (Wurman et al. 2021) for every cell added so far: the smoothed |V| times the sweep's
+        aspect factor (capped 1.086), plus the unobserved-motion term Vp (1 - |cos theta|) of that sweep's detection
+        (theta from the motion to the beam direction at the cell), weighted by how close the cell is to the
+        vortex peak (min(1, adjusted |V| / Vda)) so the weak cells around the vortex are not inflated.
+        Sweeps without a finalized detection (finalize_vgmax) keep the plain |V|."""
+        from dreader_modes import W21_FOLD_THETA
+        out = []
+        for v, az, d in zip(self.v, self.az, self.det):
+            if not d or "vda" not in d:
+                out.append(v)
+                continue
+            va = v * d["w21_ar"]
+            c = np.cos(np.radians(d.get("trans_dir", 0.0) - az))
+            term = d["vp"] * (1.0 - (np.abs(c) if W21_FOLD_THETA else c))
+            out.append(va + term * np.clip(va / max(d["vda"], 1e-6), 0.0, 1.0))
+        return out
+
+    def grid(self, res_m=100.0, product="vgmax"):
+        """Rasterize to {'M': (ny, nx) array (NaN = no data), 'x0', 'y0' (km), 'res_km'}.
+        product 'vgmax' (default; needs finalize_vgmax on the detections first) or 'velmag' (plain smoothed |V|)."""
         if not self.x:
             return None
-        x, y, v = np.concatenate(self.x), np.concatenate(self.y), np.concatenate(self.v)
+        vv = self.vgmax_values() if product == "vgmax" else self.v
+        x, y, v = np.concatenate(self.x), np.concatenate(self.y), np.concatenate(vv)
         res = max(res_m, 10.0) / 1000.0
         x0, y0 = float(x.min()), float(y.min())
         nx = int((x.max() - x0) / res) + 1
@@ -716,7 +911,6 @@ class WindSwath:
             M = np.max([P[i:i + ny, j:j + nx] for i in range(3) for j in range(3)], axis=0)
         M[~np.isfinite(M)] = np.nan
         return {"M": M, "x0": x0, "y0": y0, "res_km": res}
-
 
 
 def swath_field_for_sweep(sweep, g, ref, radar_lat, radar_lon):
@@ -746,7 +940,119 @@ def swath_field_for_sweep(sweep, g, ref, radar_lat, radar_lon):
     return np.ma.masked_invalid(out)
 
 
-def swath_to_ascii(g, ref, path, unix, alt_m=0.0, sensor="Radar", product="vmax",
+def beam_height_m(rng_m, el_deg):
+    """Vectorized 4/3-earth beam height above the radar (m), the same geometry as _beam_geometry."""
+    r = np.asarray(rng_m, dtype=np.float64)
+    e = np.radians(np.asarray(el_deg, dtype=np.float64))
+    return np.sqrt(r ** 2 + APPEARTHRAD ** 2 + 2.0 * APPEARTHRAD * r * np.sin(e)) - APPEARTHRAD
+
+
+def height_factor(z_m, alpha=0.0, floor_m=100.0):
+    """Beam-height-to-ground-level scale for wind speed: 1 at or below floor_m, (floor_m / z) ** alpha above it.
+    alpha is the exponent of the wind-speed profile (speed ~ z ** alpha, so alpha > 0 means winds weaken toward the
+    ground); alpha = 0 turns the correction off. Alexander (2010) found the peak-wind profile below roughly 100 m
+    nearly flat, which is why gates at or below the floor are left alone."""
+    z = np.maximum(np.asarray(z_m, dtype=np.float64), 1.0)
+    if not alpha:
+        return np.ones_like(z)
+    f = float(max(floor_m, 1.0))
+    return np.where(z > f, (f / z) ** float(alpha), 1.0)
+
+
+def _adjust_fields(sweep, field, box_km, ar, vda, vp, vp_dir, fold=None, whole=False, taper_km=3.0,
+                   method="alexander", alpha=0.0, floor_m=100.0):
+    """Shared core of VADJ / VG_ADJ. With a correction weight w (1 inside the window, below) every good gate gets
+        VADJ   = V * (1 + (ar - 1) w)                                 signed, aspect-corrected (beam height)
+        VG_ADJ = VADJ * fz + [translation term]                       ground-relative, fz = height_factor(z, ...)
+    method 'alexander' (Alexander 2010, eq. 3.11; DREADER): signed, term = w * Vp * sin(beta - az) * min(1, |VADJ| /
+        Vda), the cross-beam part of the vortex motion (beta = direction it moves toward, az = the gate's beam azimuth).
+    method 'w21' (Wurman et al. 2021): magnitude, |VADJ| * fz + w * Vp (1 - cos theta) * min(1, |VADJ| / Vda), theta
+        between the motion and the beam, folded to 0-90 deg unless dreader_modes.W21_FOLD_THETA is off.
+    whole=False: w = 1 inside box_km (x0, x1, y0, y1; radar-relative km) and the gates outside are masked.
+    whole=True : every gate with data is kept; w = 1 inside the box and fades linearly to 0 over taper_km outside it, so
+                 the far field is the plain velocity (VADJ = V, VG_ADJ = V or |V|), apart from the optional height scale.
+    Returns (vadj, vg_adj) masked arrays shaped like sweep.fields[field]."""
+    if fold is None:
+        from dreader_modes import W21_FOLD_THETA as fold
+    V = np.ma.filled(np.ma.asarray(sweep.fields[field], float), np.nan)
+    az = np.asarray(sweep.azimuth, float)[:V.shape[0]] % 360.0
+    rm = np.asarray(sweep.ranges, float)[:V.shape[1]]
+    rkm = rm / 1000.0
+    a = np.radians(az)
+    X, Y = np.outer(np.sin(a), rkm), np.outer(np.cos(a), rkm)
+    x0, x1, y0, y1 = box_km
+    if whole:
+        ok = np.isfinite(V)
+        d = np.hypot(np.maximum(np.maximum(x0 - X, X - x1), 0.0), np.maximum(np.maximum(y0 - Y, Y - y1), 0.0))
+        w = np.clip(1.0 - d / max(float(taper_km), 1e-6), 0.0, 1.0)
+    else:
+        ok = np.isfinite(V) & (X >= x0) & (X <= x1) & (Y >= y0) & (Y <= y1)
+        w = 1.0
+    vadj = V * (1.0 + (float(ar) - 1.0) * w)
+    va = np.abs(vadj)
+    el = np.asarray(sweep.elevation, float)[:V.shape[0]] if getattr(sweep, "elevation", None) is not None else \
+        np.full(V.shape[0], float(getattr(sweep, "fixed_angle", 0.0) or 0.0))
+    fz = height_factor(beam_height_m(rm[None, :], el[:, None]), alpha, floor_m)
+    weight = np.clip(va / max(float(vda), 1e-6), 0.0, 1.0)
+    if str(method).lower().startswith("w"):
+        c = np.cos(np.radians(float(vp_dir) - az))[:, None]
+        term = float(vp) * (1.0 - (np.abs(c) if fold else c))
+        vg = va * fz + w * term * weight
+    else:
+        term = float(vp) * np.sin(np.radians(float(vp_dir) - az))[:, None]
+        vg = vadj * fz + w * term * weight
+    return (np.ma.masked_invalid(np.where(ok, vadj, np.nan)).astype("float32"),
+            np.ma.masked_invalid(np.where(ok, vg, np.nan)).astype("float32"))
+
+
+def vgmax_field_for_sweep(sweep, field, det, box_km, fold=None):
+    """Per-gate VG_ADJ (W21 Vgmax applied gate by gate) for one tracked sweep from its finalized detection *det*
+    (finalize_vgmax). Returns a masked array shaped like sweep.fields[field], or None without a Vgmax block."""
+    if not det or "vda" not in det or field not in sweep.fields:
+        return None
+    return _adjust_fields(sweep, field, box_km, det["w21_ar"], det["vda"], det["vp"],
+                          det.get("trans_dir", 0.0) or 0.0, fold, method="w21")[1]
+
+
+def vadj_for_point(sweep, field, center_km, vp=0.0, vp_dir=0.0, beamwidth_deg=1.0, factor="w21", half_km=1.5,
+                   fit_radius_km=None, fold=None, why=None, box_km=None, whole=False, taper_km=3.0,
+                   method="alexander", height_alpha=0.0, height_floor_m=100.0, fit_override=None):
+    """VADJ and VG_ADJ for one sweep around a vortex center (radar-relative km), straight from the velocity field.
+
+    The couplet is measured the way the axisymmetric patch does it (fit_rmw: the extreme inbound / outbound gates
+    inside the fit circle; diameter = their separation), the aspect factor comes from that diameter, the beam width
+    and the range to the center (factor 'w21' = Wurman 2021, capped 1.086; 'dreader' = DREADER's, capped 1.14),
+    and Vda is the larger corrected extreme. vp (m/s) and vp_dir (deg, the direction the vortex moves TOWARD) are
+    the track motion. The window is half_km around the center unless box_km (x0, x1, y0, y1) is given. whole=True keeps the whole sweep
+    with the correction fading out over taper_km beyond the window. method / height_alpha / height_floor_m choose how
+    VG_ADJ is built and the optional beam-height scale (see _adjust_fields).
+    fit_override ({'fit_diam_m', 'ext_min', 'ext_max'}) replaces the automatic fit: used for manual two-gate picks,
+    where the user chose the extreme gates.
+    Returns {'vadj', 'vg_adj', 'ar', 'vda', 'diam_m'} or None (reason appended to *why*)."""
+    from dreader_modes import aspect_ratio_correction, aspect_ratio_correction_w21
+    P = _prep(sweep, field)
+    if P is None:
+        if why is not None:
+            why.append("the sweep has no usable data for this field")
+        return None
+    fit = dict(fit_override) if fit_override else fit_rmw(P, center_km, fit_radius_km)
+    if not fit:
+        if why is not None:
+            why.append("no inbound / outbound pair inside the fit circle")
+        return None
+    diam_km = fit["fit_diam_m"] / 1000.0
+    rc = math.hypot(center_km[0], center_km[1])
+    fn = aspect_ratio_correction_w21 if str(factor).lower().startswith("w") else aspect_ratio_correction
+    ar = float(fn(beamwidth_deg, rc, diam_km))
+    vda = max(abs(fit["ext_min"]), abs(fit["ext_max"])) * ar
+    half = max(0.05, float(half_km))
+    box = box_km or (center_km[0] - half, center_km[0] + half, center_km[1] - half, center_km[1] + half)
+    vadj, vg = _adjust_fields(sweep, field, box, ar, vda, vp, vp_dir, fold, whole, taper_km, method, height_alpha,
+                              height_floor_m)
+    return {"vadj": vadj, "vg_adj": vg, "ar": ar, "vda": float(vda), "diam_m": float(fit["fit_diam_m"])}
+
+
+def swath_to_ascii(g, ref, path, unix, alt_m=0.0, sensor="Radar", product="vgmax",
                    unit="m/s", fill=0.0, south_first=False):
     """Write the swath grid as a swath ASCII file (named swath.<name>: the prefix is added when missing;
     returns the path written).
@@ -781,13 +1087,13 @@ def swath_to_ascii(g, ref, path, unix, alt_m=0.0, sensor="Radar", product="vmax"
     return path
 
 
-def swath_to_csv(g, ref, path):
+def swath_to_csv(g, ref, path, label="Vgmax(m/s)"):
     """Write the swath grid cells that hold data: East/North (km from the seed), lat, lon, |V|."""
     M = g["M"]
     iy, ix = np.where(np.isfinite(M))
     with open(path, "w", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["East(km)", "North(km)", "Lat(deg)", "Lon(deg)", "VelMagMax(m/s)"])
+        w.writerow(["East(km)", "North(km)", "Lat(deg)", "Lon(deg)", label])
         for j, i in zip(iy, ix):
             x = g["x0"] + (i + 0.5) * g["res_km"]
             y = g["y0"] + (j + 0.5) * g["res_km"]
@@ -795,7 +1101,6 @@ def swath_to_csv(g, ref, path):
             w.writerow([f"{x:.3f}", f"{y:.3f}", f"{lat:.6f}", f"{lon:.6f}", f"{M[j, i]:.1f}"])
 
 
-# ───────────────────────────────────────────────────────────── isolation
 def isolate_detections(dets, maxtimediff=600.0, maxelevdiff=2.0, maxlatdiff=0.03,
                        maxlondiff=0.03, mindetects=3):
     """Group detections (in chronological order) into vortices.
@@ -862,7 +1167,6 @@ def isolate_detections(dets, maxtimediff=600.0, maxelevdiff=2.0, maxlatdiff=0.03
     return tracks
 
 
-# ───────────────────────────────────────────────────────────── tracking
 def track_vortices(dets, track, deltz=0.0):
     """Translation and tilt for the detections in *track* (indices into *dets*).
 
@@ -883,6 +1187,11 @@ def track_vortices(dets, track, deltz=0.0):
     if abs(deltz) > TOL:
         nlay = max(1, int(math.ceil((maxh - minh) / deltz)))
         edges = [(minh + i * deltz, minh + (i + 1) * deltz) for i in range(nlay)]
+    elif len({round(float(o.get("elevation", 0.0)), 1) for o in obs}) == 1:
+        # One elevation angle (a PPI series, or a manual track): the beam height only drifts with range, so
+        # DREADER's height quartiles would leave each layer with 1-2 observations and no translation would ever
+        # be computed. Treat the whole track as a single layer.
+        edges = [(minh, maxh)]
     else:
         q1, q2, q3 = (calc_percentile(h, p) for p in (25, 50, 75))
         edges = [(minh, q1), (q1, q2), (q2, q3), (q3, maxh)]
@@ -948,7 +1257,6 @@ def track_vortices(dets, track, deltz=0.0):
     return obs
 
 
-# ───────────────────────────────────────────────────────────── CSV output
 _DET_COLS = [
     ("Track", "track"), ("File", "file"), ("Sweep", "sweep"), ("Field", "field"),
     ("UnixEpochTime(s)", "time"), ("AzimuthAngle(deg)", "azimuth"), ("ElevationAng(deg)", "elevation"),
@@ -967,6 +1275,9 @@ _DET_COLS = [
     ("VertCentDiff(m)", "vert_diff_m"), ("HorizCentDiff(m)", "horiz_diff_m"),
     ("InclinAngle(deg)", "incl_deg"), ("OrientAngle(deg)", "orient_deg"),
     ("CorrInclinA(deg)", "incl_corr_deg"), ("CorrOrientA(deg)", "orient_corr_deg"),
+    ("FitRMW(m)", "rmw_m"), ("FitDiameter(m)", "fit_diam_m"), ("AR(2RMW/B)", "ar"), ("AspectCorrW21", "w21_ar"),
+    ("AdjDeltaV(m/s)", "dv_adj"), ("Vda(m/s)", "vda"), ("Vp(m/s)", "vp"), ("Theta(deg)", "theta_deg"),
+    ("Vgmax(m/s)", "vgmax"),
 ]
 
 

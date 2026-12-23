@@ -5,8 +5,8 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""
-edit/gatefilter.py — pyart-style GateFilter for GURT Vispy.
+"""GURT-edit
+edit/gatefilter.py — pyart-style GateFilter for GURT-view.
 
 Lets you pick a "filter field" (e.g. DBZ), a condition (e.g. "Equal to"),
 and a value (e.g. 0), then masks out gates that match in one or more
@@ -14,17 +14,11 @@ and a value (e.g. 0), then masks out gates that match in one or more
 calling gatefilter.exclude_equal('reflectivity', 0) then applying the
 resulting mask to whichever fields you choose.
 
-Both the math (GateFilter class) and the Qt dialog live here so
+Both the math (GateFilter class) and the Tk dialog live here so
 gurt_gui.py only needs a menu entry and a one-line callback.
 """
 
 import numpy as np
-try:
-    from PyQt5 import QtWidgets, QtCore, QtGui
-except ImportError:                      # headless / command-line use: only the math is needed
-    import types as _types
-    QtWidgets = _types.SimpleNamespace(QDialog=object)
-    QtCore = QtGui = None
 
 DLG_BG    = "#e6e6e6"
 DLG_FG    = "black"
@@ -32,15 +26,7 @@ DLG_ENTRY = "#ffffff"
 DLG_ABG   = "#cfcfcf"
 
 
-DLG_BG    = "#e6e6e6"
-DLG_FG    = "black"
-DLG_ENTRY = "#ffffff"
-DLG_ABG   = "#cfcfcf"
-
-
-# ══════════════════════════════════════════════════════════════════════════════
 # GateFilter — pyart-style condition mask builder
-# ══════════════════════════════════════════════════════════════════════════════
 
 class GateFilter:
     """Builds a boolean "excluded" mask (nrays x ngates) for one sweep,
@@ -167,11 +153,9 @@ def apply_gate_filter(sweep, filter_field: str, condition: str,
     return total
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Compound conditions (AND/OR across possibly-different fields) — used by
 # the GateFilter Brush (edit/brushes.py), which can combine several
 # conditions like "DBZ < 20 or VEL == NaN" instead of just one.
-# ══════════════════════════════════════════════════════════════════════════════
 
 def _condition_matches(sweep, field: str, condition: str,
                        value: float = 0.0, value2: float = 0.0) -> np.ndarray:
@@ -241,157 +225,133 @@ def evaluate_conditions(sweep, conditions, combine: str = "or") -> np.ndarray:
     return result
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# GateFilterDialog — Qt UI (Edit ▸ GateFilter…)
-# ══════════════════════════════════════════════════════════════════════════════
+# GateFilterDialog — Tk UI (Edit ▸ Quality control ▸ GateFilter…)
 
-class GateFilterDialog(QtWidgets.QDialog):
+class GateFilterDialog:
     """Pick a product to filter on, a condition, and which product(s) to
     mask the matching gates out of — then Apply.
 
-    Calls back into the app via `app._do_gatefilter(filter_field, condition,
-    target_fields, value, value2, scope)` so undo/refresh stay in gurt_gui.
+    GURT is a Tk application; this dialog used to be written for Qt and failed
+    with "object.__init__() takes exactly one argument" whenever PyQt5 was not
+    installed. Calls back into the app via `app._do_gatefilter(filter_field,
+    condition, target_fields, value, value2, scope)` so undo/refresh stay in
+    gurt_gui.
     """
 
     def __init__(self, app):
-        super().__init__(app)
+        import tkinter as tk
+        from tkinter import ttk, messagebox
         self.app = app
-        self.setWindowTitle("GateFilter")
-        self.setStyleSheet(f"background-color: {DLG_BG}; color: {DLG_FG};")
-        self.setModal(True)
-
-        if app.volume is None:
-            QtWidgets.QMessageBox.warning(self, "GateFilter", "No radar data loaded.")
-            QtCore.QTimer.singleShot(0, self.reject)
+        self._tk, self._ttk, self._mb = tk, ttk, messagebox
+        if getattr(app, "volume", None) is None:
+            messagebox.showwarning("GateFilter", "No radar data loaded.", parent=app)
             return
-
         self.fields = list(app.volume.field_names)
         if not self.fields:
-            QtWidgets.QMessageBox.warning(self, "GateFilter", "No fields available.")
-            QtCore.QTimer.singleShot(0, self.reject)
+            messagebox.showwarning("GateFilter", "No fields available.", parent=app)
             return
-
         self._build()
 
     def _build(self):
-        grid = QtWidgets.QGridLayout(self)
-        grid.setContentsMargins(10, 10, 10, 10)
-        grid.setVerticalSpacing(6)
+        tk, ttk = self._tk, self._ttk
+        win = self.win = tk.Toplevel(self.app)
+        win.title("GateFilter")
+        win.configure(bg=DLG_BG)
+        win.resizable(False, False)
+        win.transient(self.app)
 
-        def label(text):
-            lbl = QtWidgets.QLabel(text)
-            lbl.setStyleSheet(f"color: {DLG_FG};")
-            return lbl
+        def label(text, r, c=0, **kw):
+            tk.Label(win, text=text, bg=DLG_BG, fg=DLG_FG, **kw).grid(
+                row=r, column=c, sticky="w", padx=8, pady=3)
 
-        grid.addWidget(label("Filter on product:"), 0, 0)
-        active_panel = getattr(self.app, "_active_panel", None)
-        default_field = (active_panel.field_combo.get()
-                         if active_panel and
-                         active_panel.field_combo.get() in self.fields
-                         else self.fields[0])
-        self.filter_field_combo = QtWidgets.QComboBox()
-        self.filter_field_combo.addItems(self.fields)
-        self.filter_field_combo.setCurrentText(default_field)
-        grid.addWidget(self.filter_field_combo, 0, 1)
+        active = getattr(self.app, "_active_panel", None)
+        try:
+            cur = active.field_combo.get() if active is not None else None
+        except Exception:
+            cur = None
+        default_field = cur if cur in self.fields else self.fields[0]
 
-        grid.addWidget(label("Condition:"), 1, 0)
-        self.condition_combo = QtWidgets.QComboBox()
-        self.condition_combo.addItems(list(CONDITIONS.keys()))
-        self.condition_combo.setCurrentText("Equal to (==)")
-        self.condition_combo.currentTextChanged.connect(self._refresh_value_state)
-        grid.addWidget(self.condition_combo, 1, 1)
+        label("Filter on product:", 0)
+        self.filter_field = tk.StringVar(value=default_field)
+        ttk.Combobox(win, textvariable=self.filter_field, values=self.fields,
+                     state="readonly", width=14).grid(row=0, column=1, sticky="w", padx=8)
 
-        grid.addWidget(label("Value:"), 2, 0)
-        self.value_edit = QtWidgets.QLineEdit("0.0")
-        self.value_edit.setFixedWidth(90)
-        grid.addWidget(self.value_edit, 2, 1)
+        label("Condition:", 1)
+        self.condition = tk.StringVar(value="Equal to (==)")
+        cb = ttk.Combobox(win, textvariable=self.condition, values=list(CONDITIONS.keys()),
+                          state="readonly", width=24)
+        cb.grid(row=1, column=1, sticky="w", padx=8)
+        cb.bind("<<ComboboxSelected>>", self._refresh_value_state)
 
-        grid.addWidget(label("Value 2 (for between/outside):"), 3, 0)
-        self.value2_edit = QtWidgets.QLineEdit("0.0")
-        self.value2_edit.setFixedWidth(90)
-        grid.addWidget(self.value2_edit, 3, 1)
+        label("Value:", 2)
+        self.value = tk.StringVar(value="0.0")
+        self.value_entry = tk.Entry(win, textvariable=self.value, width=10, bg=DLG_ENTRY)
+        self.value_entry.grid(row=2, column=1, sticky="w", padx=8)
 
-        grid.addWidget(label("Mask out matching gates in:"), 4, 0, 1, 2)
-        self.target_list = QtWidgets.QListWidget()
-        self.target_list.setSelectionMode(
-            QtWidgets.QAbstractItemView.MultiSelection)
-        self.target_list.addItems(self.fields)
-        self.target_list.setFixedHeight(min(6, len(self.fields)) * 20 + 6)
-        grid.addWidget(self.target_list, 5, 0, 1, 2)
-        # No default selection: which product(s) get masked is exactly
-        # what's checked here, never anything implied by the "Filter on
-        # product" choice above. (An earlier version auto-checked the
-        # filter-on field here and re-synced it on every change to the
-        # filter field dropdown — which silently masked the filter-on
-        # field itself whenever a *different* target was also checked,
-        # and wiped out manual target picks whenever the filter field
-        # was changed afterward.)
+        label("Value 2 (between / outside):", 3)
+        self.value2 = tk.StringVar(value="0.0")
+        self.value2_entry = tk.Entry(win, textvariable=self.value2, width=10, bg=DLG_ENTRY)
+        self.value2_entry.grid(row=3, column=1, sticky="w", padx=8)
 
-        note = label("e.g. filter on DBZ, condition 'Equal to', value 0\n"
-                     "→ masks out gates where DBZ == 0, but only in the "
-                     "product(s) checked above\n"
-                     "(checking nothing above is a no-op — the filter-on "
-                     "product is never masked unless you check it too).")
-        note.setStyleSheet("color: #6a6a9a; font-size: 8pt;")
-        note.setWordWrap(True)
-        grid.addWidget(note, 6, 0, 1, 2)
+        label("Mask out matching gates in:", 4)
+        self.target_list = tk.Listbox(win, selectmode="multiple", exportselection=False,
+                                      height=min(8, len(self.fields)), width=24, bg=DLG_ENTRY)
+        for f in self.fields:
+            self.target_list.insert("end", f)
+        self.target_list.grid(row=5, column=0, columnspan=2, sticky="we", padx=8)
+        # No default selection: which product(s) get masked is exactly what is
+        # selected here, never implied by the "Filter on product" choice.
 
-        scope_group = QtWidgets.QGroupBox("Scope")
-        scope_layout = QtWidgets.QVBoxLayout(scope_group)
-        self.scope_sweep_radio = QtWidgets.QRadioButton("Current sweep only")
-        self.scope_volume_radio = QtWidgets.QRadioButton("All sweeps in this volume")
-        self.scope_sweep_radio.setChecked(True)
-        scope_layout.addWidget(self.scope_sweep_radio)
-        scope_layout.addWidget(self.scope_volume_radio)
-        grid.addWidget(scope_group, 7, 0, 1, 2)
+        tk.Label(win, text=("e.g. filter on DBZ, condition 'Equal to', value 0\n"
+                            "-> masks gates where DBZ == 0, only in the product(s) selected above.\n"
+                            "The filter-on product is never masked unless you select it too."),
+                 bg=DLG_BG, fg="#6a6a9a", font=("TkDefaultFont", 8), justify="left").grid(
+            row=6, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 2))
 
-        btns = QtWidgets.QHBoxLayout()
-        apply_btn = QtWidgets.QPushButton("Apply")
-        apply_btn.clicked.connect(self._on_apply)
-        close_btn = QtWidgets.QPushButton("Close")
-        close_btn.clicked.connect(self.reject)
-        btns.addStretch(1)
-        btns.addWidget(apply_btn)
-        btns.addWidget(close_btn)
-        btns.addStretch(1)
-        grid.addLayout(btns, 8, 0, 1, 2)
+        sf = tk.LabelFrame(win, text="Scope", bg=DLG_BG, fg=DLG_FG)
+        sf.grid(row=7, column=0, columnspan=2, sticky="we", padx=8, pady=4)
+        self.scope = tk.StringVar(value="sweep")
+        for txt, val in (("Current sweep only", "sweep"), ("All sweeps in this volume", "volume")):
+            tk.Radiobutton(sf, text=txt, variable=self.scope, value=val, bg=DLG_BG, fg=DLG_FG,
+                           activebackground=DLG_BG).pack(anchor="w")
 
+        bf = tk.Frame(win, bg=DLG_BG)
+        bf.grid(row=8, column=0, columnspan=2, pady=(4, 8))
+        tk.Button(bf, text="Apply", width=9, command=self._on_apply).pack(side="left", padx=6)
+        tk.Button(bf, text="Close", width=9, command=win.destroy).pack(side="left", padx=6)
+        win.bind("<Escape>", lambda e: win.destroy())
         self._refresh_value_state()
+        win.grab_set()
 
     def _refresh_value_state(self, *_):
-        n = CONDITIONS.get(self.condition_combo.currentText(), 1)
-        self.value_edit.setEnabled(n >= 1)
-        self.value2_edit.setEnabled(n >= 2)
+        n = CONDITIONS.get(self.condition.get(), 1)
+        self.value_entry.configure(state="normal" if n >= 1 else "disabled")
+        self.value2_entry.configure(state="normal" if n >= 2 else "disabled")
 
     def _on_apply(self):
-        filter_field = self.filter_field_combo.currentText().strip()
-        condition = self.condition_combo.currentText()
+        mb = self._mb
+        filter_field = self.filter_field.get().strip()
+        condition = self.condition.get()
         if not filter_field:
-            QtWidgets.QMessageBox.warning(self, "GateFilter", "Choose a product to filter on.")
+            mb.showwarning("GateFilter", "Choose a product to filter on.", parent=self.win)
             return
         n_vals = CONDITIONS.get(condition, 1)
         try:
-            value = float(self.value_edit.text()) if n_vals >= 1 else 0.0
-            value2 = float(self.value2_edit.text()) if n_vals >= 2 else 0.0
+            value = float(self.value.get()) if n_vals >= 1 else 0.0
+            value2 = float(self.value2.get()) if n_vals >= 2 else 0.0
         except ValueError:
-            QtWidgets.QMessageBox.warning(self, "GateFilter", "Value(s) must be numeric.")
+            mb.showwarning("GateFilter", "Value(s) must be numeric.", parent=self.win)
             return
-
-        target_fields = [item.text() for item in self.target_list.selectedItems()]
+        target_fields = [self.target_list.get(i) for i in self.target_list.curselection()]
         if not target_fields:
-            QtWidgets.QMessageBox.warning(
-                self, "GateFilter",
-                "Choose at least one product to mask out gates in.")
+            mb.showwarning("GateFilter", "Choose at least one product to mask out gates in.",
+                           parent=self.win)
             return
-
-        scope = "volume" if self.scope_volume_radio.isChecked() else "sweep"
-        if scope == "volume":
-            btn = QtWidgets.QMessageBox.question(
-                self, "GateFilter",
-                "Apply to all sweeps in this volume?\nThis cannot be undone with Ctrl+Z.")
-            if btn != QtWidgets.QMessageBox.Yes:
-                return
-
-        self.accept()
-        self.app._do_gatefilter(filter_field, condition, target_fields,
-                                value, value2, scope)
+        scope = self.scope.get()
+        if scope == "volume" and not mb.askyesno(
+                "GateFilter", "Apply to all sweeps in this volume?\nThis cannot be undone with Ctrl+Z.",
+                parent=self.win):
+            return
+        self.win.grab_release()
+        self.win.destroy()
+        self.app._do_gatefilter(filter_field, condition, target_fields, value, value2, scope)

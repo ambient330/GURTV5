@@ -49,7 +49,7 @@ KOUN     35.2358  -97.4619  0.0      379
 The radar line is only used to label output and to turn grid points into latitude and longitude. The
 heading is carried along and not used for anything.
 
-The three grid lines are `start step count`. x is metres east of the radar, y is metres north. The grid has
+The three grid lines are `start step count`. x is meters east of the radar, y is meters north. The grid has
 `nx` steps, so the output has `nx + 1` columns (it includes both ends). The time line works the same way, in
 seconds. `-1 1 -1` means start at the first observation, step one second, run to the last observation, and
 that is what you want nearly all the time.
@@ -58,8 +58,8 @@ Each observation line is a UTC time followed by nine numbers:
 
 | column | meaning |
 |---|---|
-| `azim`, `rang` | where the vortex centre is: degrees clockwise from north, metres from the radar |
-| `radius` | radius of maximum wind, metres |
+| `azim`, `rang` | where the vortex center is: degrees clockwise from north, meters from the radar |
+| `radius` | radius of maximum wind, meters |
 | `maxtan` | peak tangential wind at that radius, m/s |
 | `coretan`, `decaytan` | exponent of the tangential wind inside / outside the radius |
 | `maxrad` | peak radial wind at that radius, m/s (negative is inflow) |
@@ -73,7 +73,7 @@ Position is a cubic spline through the observations. Radius, peak winds and expo
 linearly between observations. At each second it takes the 3-point derivative of the position and calls that the
 translation speed.
 
-The wind at a grid point a distance r from the centre is
+The wind at a grid point a distance r from the center is
 
 ```
 Vt = maxtan * (r / radius) ^ coretan       r <= radius
@@ -86,11 +86,11 @@ out. The translation vector is then added on top of both. The speed printed is t
 Two consequences that surprise people:
 
 1. The translation speed is added to the wind everywhere, not only near the vortex. If the track is jittery
-   (detections that wander a few hundred metres from scan to scan) the model sees a tornado racing around
+   (detections that wander a few hundred meters from scan to scan) the model sees a tornado racing around
    at 100 m/s and the swath shows it. One raw track gave 420 m/s. This is why GURT smooths tracks before it
    writes a parameter file, see below.
 2. With a decay exponent near -0.6 the wind falls off slowly. At 20 radii it is still about 17 percent of the peak.
-   A single bad second in the track can lift winds over a few kilometres. A steeper exponent
+   A single bad second in the track can lift winds over a few kilometers. A steeper exponent
    (-1 or so) keeps the far field small if that matches the tornado better.
 
 ## Output
@@ -147,7 +147,7 @@ DORADE sweepfiles keep ray times as seconds from the start of the sweep. GURT ad
 
 ## Grid resolution and speed
 
-The grid comes from the parameter file. To change it without editing the file, use `--res 50` (metres, x and y)
+The grid comes from the parameter file. To change it without editing the file, use `--res 50` (meters, x and y)
 and `--dt 5` (seconds). The extent stays the same.
 
 Work is cells times time steps. A 10 m grid over a 17 km track is a lot of cells. Some numbers from one
@@ -191,11 +191,11 @@ that has one mislinked detection it jumps for a few scans and the model adds all
 The radial columns are normally guesses. Tick the fit option in the export dialog and GURT fits them to the
 Doppler velocities of every scan instead. Only the radial profile (`maxrad`, `corerad`, `decayrad`) is touched.
 
-It minimises one cost over the whole track: the squared difference between observed velocity and the
+It minimizes one cost over the whole track: the squared difference between observed velocity and the
 model's beam velocity near each vortex, plus a penalty on change from one scan to the next (the time
 coupling field, 0 fits each scan alone), plus a weak pull toward the values you started with. A uniform
 background wind is solved for each scan so the surrounding flow is not read as inflow. Scans without usable
-velocity follow their neighbours. The dialog shows the misfit before and after and the fitted `maxrad` range.
+velocity follow their neighbors. The dialog shows the misfit before and after and the fitted `maxrad` range.
 The code is `vrfit.py`, and `tests/test_vrfit.py` shows how it behaves on made-up vortices.
 
 Treat the result as a starting point. It only knows the beam component of the wind, and a single Doppler

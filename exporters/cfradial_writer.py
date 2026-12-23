@@ -19,7 +19,7 @@ NEXRAD MSG31 writer.  Re-exported from ``exporters/__init__.py`` so
 
 Naming and structure follow lrose-core's Radx CfRadial writer
 (``RadxNcfStr.cc`` / ``NcfRadxFile_write.cc``, Mike Dixon / NCAR — BSD
-licence) as closely as GURT's data model allows, so files written here
+license) as closely as GURT's data model allows, so files written here
 read cleanly in RadxConvert, Radx-based displays, and other strict
 CF-Radial-1.4 tools.  Anything lrose-core tracks that GURT's
 ``RadarVolume`` / ``SweepData`` model has no data for (calibration
@@ -74,7 +74,6 @@ try:
 except ImportError:
     NETCDF4_AVAILABLE = False
 
-# ── RadxNcfStr-style name/long_name/units constants (subset GURT needs) ────
 _CF_CONVENTION      = "CF-1.7"
 _BASE_CONVENTION    = "CF-Radial"
 _CF_VERSION         = "CF-Radial-1.4"
@@ -111,9 +110,7 @@ _AZIMUTH_STANDARD   = "ray_azimuth_angle"
 _ELEVATION_STANDARD = "ray_elevation_angle"
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Internal helpers
-# ──────────────────────────────────────────────────────────────────────────
 
 def _w3c_str(dt: Optional[datetime]) -> str:
     """W3C datetime string, e.g. 2024-01-01T00:00:00Z (matches RadxTime::getW3cStr)."""
@@ -227,15 +224,14 @@ def _sweep_param(sw, vol, key: str) -> Optional[float]:
     return None
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Public writer
-# ──────────────────────────────────────────────────────────────────────────
 
 @_serialized
 def write_cfradial(
     vol,
     out_dir: str,
     sweep_indices: Optional[Sequence[int]] = None,
+    filename: Optional[str] = None,
 ) -> str:
     """
     Write a GURT ``RadarVolume`` as a CF-Radial 1.4 NetCDF4 file, following
@@ -249,6 +245,8 @@ def write_cfradial(
         Destination directory (created if it does not exist).
     sweep_indices : sequence of int, optional
         Which sweep indices from *vol* to include.  Defaults to all.
+    filename : str, optional
+        Name of the file in *out_dir*.  Defaults to cfrad.<start time>_<radar>_<SUR|RHI>.nc.
 
     Returns
     -------
@@ -268,7 +266,6 @@ def write_cfradial(
     if not sweeps:
         raise ValueError("No sweeps selected for export.")
 
-    # ── Common range axis: pad shorter sweeps to the longest ──────────────
     ngates_each = [len(sw.ranges) for sw in sweeps]
     ngates      = max(ngates_each)
     ref_sw      = sweeps[ngates_each.index(ngates)]
@@ -277,7 +274,6 @@ def write_cfradial(
     r0          = float(ranges[0]) if len(ranges) else 0.0
     n_gates_vary = len(set(ngates_each)) > 1
 
-    # ── Concatenate per-sweep geometry ────────────────────────────────────
     az_parts, el_parts   = [], []
     sweep_start, sweep_end = [], []
     fixed_angles_out     = []
@@ -322,15 +318,24 @@ def write_cfradial(
 
         sw_t0  = sw.scan_time or base_dt
         offset = (sw_t0 - base_dt).total_seconds()
-        ray_times_parts.append(
-            offset + np.linspace(0.0, max(nrays - 1, 0), nrays, dtype="float64")
-        )
+        rt = getattr(sw, "ray_time", None)               # real per-ray times, when the sweep has them
+        rt = None if rt is None or len(rt) != nrays else np.asarray(rt, dtype="float64")
+        if rt is not None and np.isfinite(rt).all() and (nrays == 1 or np.ptp(rt) > 0):
+            ray_times_parts.append(offset + (rt - rt[0]))
+        else:
+            ray_times_parts.append(
+                offset + np.linspace(0.0, max(nrays - 1, 0), nrays, dtype="float64")
+            )
 
         for key in ip_keys:
             val = _sweep_param(sw, vol, key)
             if val is not None:
                 ip_has_any[key] = True
-                ip_parts[key].append(np.full(nrays, val, dtype="float32"))
+                # one value per ray where the sweep has them (the PRT may change within a sweep)
+                own = (getattr(sw, "instrument_parameters", None) or {}).get(key)
+                own = np.ma.filled(np.ma.asarray(own["data"], dtype="float32"), np.nan).ravel() if own else None
+                ip_parts[key].append(own if own is not None and own.size == nrays
+                                     else np.full(nrays, val, dtype="float32"))
             else:
                 ip_parts[key].append(np.full(nrays, np.nan, dtype="float32"))
 
@@ -350,18 +355,15 @@ def write_cfradial(
     # the other instrument_parameters variables.
     unambiguous_range_m = spacing * ngates
 
-    # ── Field union across all selected sweeps ────────────────────────────
     field_names = list(dict.fromkeys(
         name for sw in sweeps for name in sw.fields.keys()
     ))
 
-    # ── Output filename ───────────────────────────────────────────────────
     ts        = base_dt.strftime("%Y%m%d_%H%M%S")
     site      = (vol.radar_name or "UNKN").strip().replace(" ", "_") or "UNKN"
     scan_tag  = "RHI" if sweep_mode_strs and sweep_mode_strs[0] == _MODE_RHI else "SUR"
-    dest      = os.path.join(out_dir, f"cfrad.{ts}_{site}_{scan_tag}.nc")
+    dest      = os.path.join(out_dir, filename or f"cfrad.{ts}_{site}_{scan_tag}.nc")
 
-    # ── Write NetCDF4 ──────────────────────────────────────────────────────
     nc = netCDF4.Dataset(dest, "w", format="NETCDF4")
 
     # Dimensions (RadxNcfStr::_addDimensions)
@@ -372,7 +374,6 @@ def write_cfradial(
     nc.createDimension("string_length_32", 32)
     nc.createDimension("status_xml_length", 1)
 
-    # ── Global attributes (RadxNcfStr::_addGlobalAttributes) ───────────────
     sub_conventions = f"{_BASE_CONVENTION} instrument_parameters radar_parameters"
 
     nc.Conventions          = _CF_CONVENTION
@@ -404,7 +405,6 @@ def write_cfradial(
     nc.time_coverage_end    = _w3c_str(end_dt)
     nc.end_time             = _dashed_str(end_dt)
 
-    # ── "Global variables" (RadxNcfStr / CF-Radial §4.3) ────────────────────
     # These MUST be real variables, not just global attributes -- strict
     # readers (incl. RadX/Radx-derived and some GIS NetCDF importers) look
     # them up as typed variables and raise a text/number conversion error
@@ -445,16 +445,14 @@ def write_cfradial(
     nc.variables["time_coverage_end"].long_name = _LONG["time_coverage_end"]
     nc.variables["time_coverage_end"].units     = "unitless"
 
-    # ── time ──────────────────────────────────────────────────────────────
     v = nc.createVariable("time", "f8", ("time",))
     v.units         = f"seconds since {base_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}"
     v.standard_name = "time"
     v.long_name     = "time_in_seconds_since_volume_start"
     v.calendar      = "gregorian"
     v.comment       = "times are relative to the volume start_time"
-    v[:]            = time_data
+    v[:]            = time_data + base_dt.microsecond * 1e-6     # the units carry whole seconds only
 
-    # ── range ─────────────────────────────────────────────────────────────
     v = nc.createVariable("range", "f4", ("range",))
     v.units                          = "meters"
     v.standard_name                  = "projection_range_coordinate"
@@ -465,14 +463,12 @@ def write_cfradial(
     v.meters_between_gates           = spacing
     v[:]                             = ranges
 
-    # ── azimuth ───────────────────────────────────────────────────────────
     v = nc.createVariable("azimuth", "f4", ("time",))
     v.units         = "degrees"
     v.standard_name = _AZIMUTH_STANDARD
     v.long_name     = _LONG["azimuth"]
     v[:]            = azimuth_data
 
-    # ── elevation ─────────────────────────────────────────────────────────
     v = nc.createVariable("elevation", "f4", ("time",))
     v.units         = "degrees"
     v.standard_name = _ELEVATION_STANDARD
@@ -480,7 +476,6 @@ def write_cfradial(
     v.positive      = "up"
     v[:]            = elevation_data
 
-    # ── grid_mapping (projection) variable ──────────────────────────────────
     proj = nc.createVariable("grid_mapping", "i4", ())
     proj.grid_mapping_name = "radar_lidar_radial_scan"
     proj.longitude_of_projection_origin = float(vol.longitude)
@@ -489,7 +484,6 @@ def write_cfradial(
     proj.false_northing = 0.0
     proj.false_easting  = 0.0
 
-    # ── latitude / longitude / altitude ───────────────────────────────────
     v = nc.createVariable("latitude",  "f8", ())
     v.long_name = _LONG["latitude"];  v.units = "degrees_north"; v.assignValue(vol.latitude)
     v = nc.createVariable("longitude", "f8", ())
@@ -498,7 +492,6 @@ def write_cfradial(
     v.long_name = _LONG["altitude"];  v.units = "meters"; v.positive = "up"
     v.assignValue(vol.altitude)
 
-    # ── sweep index arrays (RadxNcfStr::_addSweepVariables) ─────────────────
     v = nc.createVariable("sweep_number", "i4", ("sweep",))
     v.long_name = _LONG["sweep_number"]
     v[:] = np.arange(len(sweeps), dtype="int32")
@@ -528,7 +521,6 @@ def write_cfradial(
     v.long_name = _LONG["ray_angle_res"]
     v[:] = np.array(ray_angle_res_out, dtype="float32")
 
-    # ── Extra range-derived ray variables ────────────────────────────────────
     v = nc.createVariable("ray_start_range", "f4", ("time",))
     v.units     = "meters"
     v.long_name = "start_range_for_ray"
@@ -539,14 +531,12 @@ def write_cfradial(
     v.long_name = "gate_spacing_for_ray"
     v[:] = np.full(nrays_total, spacing, dtype="float32")
 
-    # ── unambiguous_range (per-ray, RadxNcfStr::UNAMBIGUOUS_RANGE) ─────────
     v = nc.createVariable("unambiguous_range", "f4", ("time",))
     v.units     = "meters"
     v.long_name = _LONG["unambiguous_range"]
     v.meta_group = "instrument_parameters"
     v[:] = np.full(nrays_total, unambiguous_range_m, dtype="float32")
 
-    # ── nyquist_velocity / prt / prt_ratio (per-ray, only if real data) ────
     for key, units in (
         ("nyquist_velocity", "meters per second"),
         ("prt",              "seconds"),
@@ -561,7 +551,6 @@ def write_cfradial(
         v.meta_group = "instrument_parameters"
         v[:] = data
 
-    # ── frequency (volume-wide, RadxNcfStr::_addFrequencyVariable) ─────────
     freq_val = _sweep_param(sweeps[0], vol, "frequency")
     if freq_val is not None:
         nc.createDimension("frequency", 1)
@@ -571,7 +560,6 @@ def write_cfradial(
         v.meta_group = "instrument_parameters"
         v[:] = np.array([freq_val], dtype="float32")
 
-    # ── Field data ─────────────────────────────────────────────────────────
     coordinates_str = "elevation azimuth range"
     for fname in field_names:
         rows = []

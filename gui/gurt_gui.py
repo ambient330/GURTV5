@@ -5,8 +5,8 @@
 # the terms of the GNU General Public License version 2 as published by the
 # Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; see the
 # file LICENSE for details.
-"""
-gurt_gui.py — Importable GUI module for GURT Vispy.
+"""GURT-view
+gurt_gui.py — Importable GUI module for GURT-view.
 
 Exports:
     GURTVispy          — main Tk application window
@@ -29,9 +29,10 @@ import threading
 from datetime import datetime
 from fractions import Fraction
 
+import re
 import numpy as np
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, ttk, colorchooser
 
 import matplotlib
 
@@ -137,12 +138,32 @@ for _p in (_GUI_DIR, _ROOT_DIR):
 # doesn't keep growing — see brushes.py and edit/ for the implementations.
 # (gui/ and the GURTv4 root are put on sys.path by the guard above)
 import brushes
+import ringgeom
+try:
+    import polar_texture as _pt        # GPU polar-texture drawing of PPI sweeps (the mesh remains the fallback)
+except Exception:
+    _pt = None
+# GURT_RENDER=mesh forces the per-gate mesh; anything else uses the texture path wherever the sweep allows it.
+_TEXTURE_RENDER = os.environ.get("GURT_RENDER", "texture").strip().lower() != "mesh"
+# GURT_RENDER=raster draws the same polar products from a CPU-filled image of the view instead (after SoloII).
+_RASTER_RENDER = os.environ.get("GURT_RENDER", "").strip().lower() == "raster"
+try:
+    import polar_raster as _pr
+except Exception:
+    _pr = None
+if _pr is None:
+    _RASTER_RENDER = False
+import view_presets
 from edit import geometry as edit_geometry
 from edit import scaling as edit_scaling
 from edit import geolocation as edit_geolocation
 from edit import despeckle as edit_despeckle
 from edit.gatefilter import GateFilterDialog, apply_gate_filter, CONDITIONS
 from xsect_overlay import XsectTool
+from rhi_window import RhiTool
+from taste_test import TasteTest
+from cookbook import Cookbook, SuggestDialog, active_steps
+from vector_overlay import VectorTool
 
 # Vortex tracking and the axisymmetric patch are optional: when their modules are
 # not present (this release leaves them out, or GURT_LITE=1 is set)
@@ -153,6 +174,10 @@ try:
     from axisym_overlay import AxisymTool
 except ImportError:
     AxisymTool = None
+try:
+    from vad_tool import VadTool
+except Exception:       # optional: the rest of GURT works without it
+    VadTool = None
 try:
     if _os.environ.get("GURT_LITE"):
         raise ImportError("GURT_LITE")
@@ -218,9 +243,7 @@ EDIT_MODE_LABELS = {
 }
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Colormaps
-# ══════════════════════════════════════════════════════════════════════════════
 
 def _make_cmap(name, hex_colors):
     rgb = [mcolors.hex2color(h) for h in hex_colors]
@@ -247,14 +270,6 @@ SW_CMAP = _make_cmap("gurt_sw", [
     '#02A0C8','#2CA7C6','#53AEC5','#78B4C3','#9FBBC1','#C1C1C1','#DCDCDC',
     '#E6E6E6','#F2F2F2','#FFFD01','#FDC60F','#FDB313','#FC991A','#F7742D',
     '#EF6341','#E54F5B','#DE406D','#B73192','#7D26BD','#31148A','#1A0855'])
-
-VEL_CMAP = _make_cmap("gurt_vel", [
-    '#F2465B','#E0365B','#CF2646','#B71630','#9F0100','#A05060','#7C544C',
-    '#885840','#966440','#A5703E','#B37B36','#C1872E','#D09326','#DE9F1E',
-    '#ECAB16','#EFB70E','#EFC306','#EFCF00','#ECE4B0','#D0E4D0','#BFDCBF',
-    '#A1D0A1','#85C485','#67B867','#4AAD4A','#2DA12D','#0F950F','#007D00',
-    '#017100','#30855F','#48969A','#718FFE','#6A60FE','#5A24E5','#4A0EC3',
-    '#3A0EAB','#2A0E94','#673A8F','#7805A3'])
 
 VEL2_CMAP = _make_cmap("sam_vel", [
     '#2d0000',  # 200
@@ -289,23 +304,53 @@ VEL2_CMAP = _make_cmap("sam_vel", [
     '#ffdcdc',  # -200
 ])
 
-REF_CMAP = _make_cmap("gurt_ref", [
+REF_CMAP = _make_cmap("Carbone42", [
     '#F2465B','#E0365B','#CF2646','#B71630','#9F0100','#A05060','#7C544C',
     '#885840','#966440','#A5703E','#B37B36','#C1872E','#D09326','#DE9F1E',
     '#ECAB16','#EFB70E','#EFC306','#EFCF00','#ECE4B0','#D0E4D0','#BFDCBF',
     '#A1D0A1','#85C485','#67B867','#4AAD4A','#2DA12D','#0F950F','#007D00',
     '#017100','#30855F','#48969A','#718FFE','#6A60FE','#5A24E5','#4A0EC3',
     '#3A0EAB','#2A0E94','#673A8F','#7805A3'])
+VEL_CMAP = REF_CMAP            # velocity used the same colors; one map now serves both
+
+# Carbone17: the 17-color banded table of SOLO II / SOLO3 (perusal/color_tables.h "carbone17"), low -> high.
+_CARBONE17_SOLO = [(0.539, 0.066, 0.559), (0.293, 0.121, 0.621), (0.461, 0.363, 0.887), (0.437, 0.684, 0.809),
+                   (0.066, 0.543, 0.066), (0.125, 0.652, 0.125), (0.430, 0.770, 0.430), (0.633, 0.816, 0.633),
+                   (0.906, 0.902, 0.906), (0.984, 0.859, 0.050), (0.984, 0.750, 0.113), (0.879, 0.641, 0.211),
+                   (0.750, 0.535, 0.289), (0.629, 0.441, 0.344), (0.871, 0.375, 0.469), (0.945, 0.277, 0.418),
+                   (0.809, 0.156, 0.254)]
+CARBONE17_CMAP = mcolors.ListedColormap(_CARBONE17_SOLO, name="Carbone17")
+
+# The same 17 bands as printed in the El Reno photogrammetry / X-band figure (Z and Vr color bars), read off the
+# figure's color bars at one pixel row per band, so they carry that figure's print colors (approximate).
+_CARBONE17_FIG = ['#72257c', '#472c7f', '#695c9f', '#8eafd2', '#53823d', '#629b3f', '#90b964', '#b7ce9f', '#ececed',
+                  '#eed700', '#e5bd00', '#cda32a', '#b18843', '#977157', '#b95872', '#bc3f61', '#a72437']
+CARBONE17_FIG_CMAP = mcolors.ListedColormap([mcolors.hex2color(h) for h in _CARBONE17_FIG], name="Carbone17 (figure)")
+
+# Names used before the rename; still accepted wherever a color map name is read (saved layouts, recipes, scripts).
+CMAP_ALIASES = {"gurt_ref": "Carbone42", "gurt_vel": "Carbone42"}
 
 GURT_CMAPS = {
-    "gurt_ref": REF_CMAP,
-    "gurt_vel": VEL_CMAP,
+    "Carbone42": REF_CMAP,
+    "Carbone17": CARBONE17_CMAP,
+    "Carbone17 (figure)": CARBONE17_FIG_CMAP,
     "sam_vel": VEL2_CMAP,
     "gurt_zdr": ZDR_CMAP,
     "gurt_kdp": KDP_CMAP,
     "gurt_sw":  SW_CMAP,
     "gurt_cc":  CC_CMAP,
 }
+try:                       # palette-file colormaps (gui/palettes/*.pal), listed by display name
+    from pal_cmaps import load_builtin as _load_pal_cmaps
+    GURT_CMAPS.update(_load_pal_cmaps())
+except Exception:
+    pass
+
+
+def _pal_range(name):
+    """(lo, hi) when the colormap is a palette file whose colors belong to a fixed value range, else None."""
+    cm = GURT_CMAPS.get(CMAP_ALIASES.get(name, name)) if isinstance(name, str) else None
+    return getattr(cm, "pal_range", None)
 
 MPL_CMAPS = [
     "viridis","plasma","inferno","magma","cividis",
@@ -336,6 +381,7 @@ def resolve_cmap(name_or_obj):
     """Return a matplotlib Colormap from a name or object (pyart-aware)."""
     if not isinstance(name_or_obj, str):
         return name_or_obj
+    name_or_obj = CMAP_ALIASES.get(name_or_obj, name_or_obj)
     if name_or_obj in GURT_CMAPS:
         return GURT_CMAPS[name_or_obj]
     if name_or_obj.startswith("pyart_") and PYART_AVAILABLE:
@@ -367,12 +413,11 @@ def resolve_mpl_cmap(name_or_obj):
     return resolve_cmap(name_or_obj)
 
 
-# ── Field defaults ─────────────────────────────────────────────────────────────
 # (label, vmin, vmax, cmap_name)  — merged from both scripts, pyart cmap where
 # available otherwise falls back to gurt_* colormaps.
 
 def _ref_cmap():
-    return "pyart_Carbone42" if PYART_AVAILABLE else "gurt_ref"
+    return "pyart_Carbone42" if PYART_AVAILABLE else "Carbone42"
 
 FIELD_DEFAULTS = {
     "DBZH":            ("Z_h (dBZ)",          -20,  70,  _ref_cmap()),
@@ -385,11 +430,16 @@ FIELD_DEFAULTS = {
     "REF":             ("Z_h (dBZ)",          -20,  70,  _ref_cmap()),
     "VMAG_SMOOTH":     ("Smoothed |V| (m/s)",    0,  90,  "turbo"),
     "VMAG_SWATH":      ("Max smoothed |V| (m/s)", 0,  90,  "turbo"),
-    "VEL":             ("Vr (m/s)",           -84,  84,  "gurt_vel"),
-    "VE":              ("Vr (m/s)",           -84,  84,  "gurt_vel"),
-    "velocity":        ("Vr (m/s)",           -84,  84,  "gurt_vel"),
-    "VU":              ("Vr (m/s)",           -84,  84,  "gurt_vel"),
-    "VELD":            ("Vr dealias (m/s)",   -60,  60,  "gurt_vel"),
+    "VGMAX_SWATH":     ("Vgmax swath (m/s)",      0,  90,  "turbo"),
+    "VADJ":            ("Vr, aspect-corrected (m/s)", -84, 84, "Carbone42"),
+    "VG_ADJ":          ("Ground-rel. adj. Vr (m/s)", -84, 84, "Carbone42"),
+    "VEL":             ("Vr (m/s)",           -84,  84,  "Carbone42"),
+    "VE":              ("Vr (m/s)",           -84,  84,  "Carbone42"),
+    "VC":              ("Vr (m/s)",           -84,  84,  "Carbone42"),
+    "VM":              ("Vr (m/s)",           -84,  84,  "Carbone42"),
+    "velocity":        ("Vr (m/s)",           -84,  84,  "Carbone42"),
+    "VU":              ("Vr (m/s)",           -84,  84,  "Carbone42"),
+    "VELD":            ("Vr dealias (m/s)",   -60,  60,  "Carbone42"),
     "ZDR":             ("Z_dr (dB)",           -2,   8,  "gurt_zdr"),
     "RHOHV":           ("rhoHV",               0,   1,  "gurt_cc"),
     "RHO":             ("rhoHV",               0,   1,  "gurt_cc"),
@@ -403,14 +453,17 @@ FIELD_DEFAULTS = {
     "SW":              ("σ (m/s)",             0,  15,  "gurt_sw"),
     "WIDTH":           ("σ (m/s)",             0,  15,  "gurt_sw"),
     "SNR":             ("SNR (dB)",          -10,  50,  _ref_cmap()),
-    # ── IQ_beta ("Open I/Q File (Beta)") default product names ─────────────
+    # NSSL CLAMPS Doppler lidar (readers/nssl_lidar_reader.py)
+    "LIDAR_SNR":       ("Lidar SNR (dB)",    -30,   5,  "turbo"),
+    "intensity":       ("SNR + 1",             1, 1.3,  "turbo"),
+    "backscatter":     ("β (km⁻¹ sr⁻¹)",       0, 3e-5, "turbo"),
     # DBZVC and DBMHC already existed above; these fill in the rest of the
     # naming convention IQ_beta offers (see IQ_beta/products.py) so freshly
     # rendered I/Q moments get sensible colors/ranges out of the box instead
-    # of falling back to the generic (-50, 50, gurt_ref) default.
+    # of falling back to the generic (-50, 50, Carbone42) default.
     "DBZHC":           ("Z_h (dBZ)",          -20,  70,  _ref_cmap()),
-    "VELH":            ("Vr (m/s)",           -84,  84,  "gurt_vel"),
-    "VELV":            ("Vr (m/s)",           -84,  84,  "gurt_vel"),
+    "VELH":            ("Vr (m/s)",           -84,  84,  "Carbone42"),
+    "VELV":            ("Vr (m/s)",           -84,  84,  "Carbone42"),
     "SNRHC":           ("SNR (dB)",          -10,  50,  _ref_cmap()),
     "SNRVC":           ("SNR (dB)",          -10,  50,  _ref_cmap()),
     # Mirrors the existing DBMHC entry's scale above for consistency.
@@ -424,10 +477,24 @@ FILE_EXTENSIONS = [
 _DORADE_NAME_PREFIXES = ("swp.",)
 
 
+def _radar_by_content(path):
+    """True for SIGMET/IRIS, NEXRAD Level III and CINRAD files: they have no fixed extension. And for NSSL lidar
+    files: .cdf alone says nothing."""
+    try:
+        if path.lower().endswith(".cdf"):
+            from readers import is_nssl_lidar
+            return is_nssl_lidar(path)
+        from readers.detect_format import detect_filetype
+        ftype = detect_filetype(path)
+        if ftype == "CINRAD":                     # short generic signature: check the structure too
+            from readers import is_cinrad_any
+            return bool(is_cinrad_any(path))
+        return ftype in ("SIGMET", "NEXRAD_L3")
+    except Exception:
+        return False
 
-# ══════════════════════════════════════════════════════════════════════════════
+
 # Stagger / Nyquist detection
-# ══════════════════════════════════════════════════════════════════════════════
 
 def detect_stagger_nyquist(volume, dorade_file=None, sweep_index=0):
     """
@@ -483,7 +550,6 @@ def detect_stagger_nyquist(volume, dorade_file=None, sweep_index=0):
     sweep_ip = getattr(cur_sweep, 'instrument_parameters', None) or {}
     ip = {**vol_ip, **sweep_ip}
 
-    # ── Wavelength ────────────────────────────────────────────────────────────
     wl_m = None
 
     if dorade_file is not None:
@@ -510,7 +576,6 @@ def detect_stagger_nyquist(volume, dorade_file=None, sweep_index=0):
     if wl_m is None:
         wl_m = 0.0533  # C-band fallback, used only when no stored Nyquist exists.
 
-    # ── PRT from DORADE RADD block (ms → s) ──────────────────────────────────
     prt_short_s = None
     prt_long_s  = None
 
@@ -539,7 +604,6 @@ def detect_stagger_nyquist(volume, dorade_file=None, sweep_index=0):
         except Exception:
             pass
 
-    # ── PRT from pyart instrument_parameters (already in seconds) ─────────────
     if prt_short_s is None and 'prt' in ip:
         try:
             arr = np.ma.filled(ip['prt']['data'], np.nan).ravel()
@@ -555,7 +619,6 @@ def detect_stagger_nyquist(volume, dorade_file=None, sweep_index=0):
             except Exception:
                 pass
 
-    # ── Helper: read stored nyquist_velocity from any available source ────────
     def _read_stored_nyquist():
         """
         Try every known location for a stored Nyquist velocity, in priority order:
@@ -602,7 +665,6 @@ def detect_stagger_nyquist(volume, dorade_file=None, sweep_index=0):
 
         return None
 
-    # ── Fallback: no PRT at all — use stored nyquist_velocity directly ────────
     if prt_short_s is None or not (np.isfinite(prt_short_s) and prt_short_s > 0):
         nyq = _read_stored_nyquist()
         if nyq is not None:
@@ -610,7 +672,6 @@ def detect_stagger_nyquist(volume, dorade_file=None, sweep_index=0):
             result['source'] = 'nyquist_velocity (no prt)'
         return result
 
-    # ── Fixed PRF ─────────────────────────────────────────────────────────────
     if prt_long_s is None or not (np.isfinite(prt_long_s) and prt_long_s > 0):
         # Prefer the stored nyquist_velocity from the file over a calculated value.
         # Only fall back to λ/(4·PRT) if no stored value is found.
@@ -628,7 +689,6 @@ def detect_stagger_nyquist(volume, dorade_file=None, sweep_index=0):
                                 f'λ={wl_m*100:.2f} cm)')
         return result
 
-    # ── Staggered PRF ─────────────────────────────────────────────────────────
     ratio  = prt_short_s / prt_long_s
     frac   = Fraction(ratio).limit_denominator(10)
     m, n   = frac.numerator, frac.denominator
@@ -654,14 +714,17 @@ def detect_stagger_nyquist(volume, dorade_file=None, sweep_index=0):
     return result
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # GUI theme constants
-# ══════════════════════════════════════════════════════════════════════════════
 
 BG      = "#1a1a2e"
 PLOT_BG = "#191970"
 BAR_BG  = "#d4d0c8"
 CB_H    = 70   # colorbar strip height in pixels
+
+def wrap_zero(deg):
+    """True when a rotation of `deg` degrees changes nothing (0, 360, -360, ...)."""
+    return float(deg) % 360.0 == 0.0
+
 
 DLG_BG      = "#e6e6e6"
 DLG_FG      = "black"
@@ -671,9 +734,7 @@ DLG_HINT    = "#205080"   # info/status hint text (was light blue on navy)
 DLG_HINT2   = "#555555"   # secondary/dim hint text (was light lavender on navy)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Colorbar renderer (PIL → Tk)
-# ══════════════════════════════════════════════════════════════════════════════
 
 """
 Merged colorbar rendering for the GUI.
@@ -709,7 +770,7 @@ def _render_header_image(text: str, fontsize: float = 12.0):
     with matplotlib.rc_context({"font.family": "sans-serif",
                                 "font.sans-serif": ["DejaVu Sans"],
                                 "font.weight": "normal"}):
-        fig = Figure(figsize=(1, 1), dpi=dpi)
+        fig = Figure(figsize=(1, 1), dpi=dpi, facecolor="black")   # black, not the default white, so no white rim shows
         canvas = FigureCanvasAgg(fig)
         t = fig.text(0, 0, text, color="white", fontsize=fontsize,
                      fontfamily="sans-serif", fontweight="normal",
@@ -735,7 +796,7 @@ def _render_colorbar(cmap, vmin: float, vmax: float, label: str, width_px: int,
                      height_px: int, **kw):
     """Colorbar image in Times New Roman bold (scoped; other matplotlib output unchanged)."""
     with matplotlib.rc_context(_CB_RC):
-        return _render_colorbar_impl(cmap, vmin, vmax, label, width_px, height_px, **kw)
+        return _render_colorbar_impl(_styled_colorbar_cmap(cmap), vmin, vmax, label, width_px, height_px, **kw)
 
 
 def _render_colorbar_impl(cmap, vmin: float, vmax: float,
@@ -928,9 +989,7 @@ def render_preset_colorbars_for_gui(selected_fields, radar, width_px, height_px,
     return images
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # VisPy PPI geometry helpers  (kept here so gurt_gui is self-contained)
-# ══════════════════════════════════════════════════════════════════════════════
 
 def _build_ppi_geometry(azimuths_deg: np.ndarray, ranges_m: np.ndarray):
     nrays  = len(azimuths_deg)
@@ -1013,9 +1072,9 @@ def _grid_ppi_for_image(sweep, data: np.ndarray):
     # Build a native-order grid (row i = az i*da_deg, ascending).
     gridded_asc = np.full((n_az, ngates), np.nan, dtype="float32")
     bins = np.floor(az_raw / da_deg).astype(int) % n_az
-    # Vectorised last-write-wins: sort by azimuth so that later rays
+    # Vectorized last-write-wins: sort by azimuth so that later rays
     # in the scan overwrite earlier ones for the same bin, matching
-    # NLR's importer "last ray wins" behaviour.
+    # NLR's importer "last ray wins" behavior.
     order = np.argsort(bins, kind="stable")
     gridded_asc[bins[order]] = data[order]
 
@@ -1027,6 +1086,163 @@ def _grid_ppi_for_image(sweep, data: np.ndarray):
     return gridded, r0_km, dr_km, da_deg
 
 
+# Color-scale style (View > Display colors & lines): solid steps and the out-of-range mask.
+_CMAP_STYLE = {"solid": True, "steps": 40, "over_on": True, "over": "#DC3AFF"}
+
+
+def set_cmap_style(ap):
+    """Take the solid / steps / out-of-range settings from an appearance dict."""
+    for k in _CMAP_STYLE:
+        if k in ap:
+            _CMAP_STYLE[k] = ap[k]
+
+
+def _cmap_style_key():
+    return tuple(_CMAP_STYLE[k] for k in ("solid", "steps", "over_on", "over"))
+
+
+# Per-field palette extras (the Parameter and Colors dialog, after solo3): exceeded / missing / emphasis / annotation.
+_FIELD_EXTRAS = {}
+_EXTRA_DEFAULT = {"exceed": None, "missing": None, "emph": "hotpink", "emin": 0.0, "emax": 0.0, "annot": None}
+
+
+def parse_color(text):
+    """'#RRGGBB', a CSS/matplotlib name, or an X11-style grayNN / greyNN -> (r, g, b, a) floats; None for ''/'none'/bad."""
+    t = (text or "").strip().lower()
+    if t in ("", "none", "transparent"):
+        return None
+    m = re.fullmatch(r"gr[ae]y(\d{1,3})", t)
+    if m:
+        g = min(100, int(m.group(1))) / 100.0
+        return (g, g, g, 1.0)
+    try:
+        return tuple(float(c) for c in mcolors.to_rgba(t))
+    except Exception:
+        return None
+
+
+def set_field_extras(fname, ex):
+    """Store (or clear, when everything is at its default) the extras for *fname*."""
+    ex = dict(ex or {})
+    live = (parse_color(ex.get("exceed")) is not None or parse_color(ex.get("missing")) is not None
+            or parse_color(ex.get("annot")) is not None
+            or (float(ex.get("emin", 0)) < float(ex.get("emax", 0))))
+    if live:
+        _FIELD_EXTRAS[fname] = {**_EXTRA_DEFAULT, **ex}
+    else:
+        _FIELD_EXTRAS.pop(fname, None)
+
+
+class _StyledCmap:
+    """A colormap carrying per-field extras. Calls pass straight through; the name encodes the extras so cache keys differ."""
+
+    def __init__(self, base, extras):
+        self.base = base
+        self.extras = extras
+        sig = "|".join(str(extras.get(k)) for k in ("exceed", "missing", "emph", "emin", "emax"))
+        self.name = getattr(base, "name", "cmap") + "#" + sig
+
+    def __call__(self, x, *a, **k):
+        return self.base(x, *a, **k)
+
+    def __getattr__(self, n):
+        return getattr(self.base, n)
+
+
+def _fields_path():
+    return os.path.join(os.path.expanduser("~"), ".gurt_fields.json")
+
+
+def save_field_extras():
+    """Write the per-field colors (exceeded / missing / emphasis / annotation) next to the appearance file."""
+    import json
+    try:
+        with open(_fields_path(), "w", encoding="utf-8") as f:
+            json.dump(_FIELD_EXTRAS, f, indent=1)
+    except OSError:
+        pass
+
+
+def load_field_extras():
+    """Read ~/.gurt_fields.json at startup; anything malformed is ignored."""
+    import json
+    try:
+        with open(_fields_path(), encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict):
+        return
+    for fname, ex in raw.items():
+        if not isinstance(ex, dict):
+            continue
+        clean = {}
+        for k in ("exceed", "missing", "emph", "annot"):
+            v = ex.get(k)
+            clean[k] = v if isinstance(v, str) and (parse_color(v) is not None) else None
+        for k in ("emin", "emax"):
+            try:
+                clean[k] = float(ex.get(k, 0.0))
+            except (TypeError, ValueError):
+                clean[k] = 0.0
+        set_field_extras(str(fname), clean)
+
+
+def _field_cmap(fname, cmap_name):
+    """resolve_cmap(), wrapped with the field's extras when it has any."""
+    base = resolve_cmap(cmap_name)
+    ex = _FIELD_EXTRAS.get(fname)
+    return _StyledCmap(base, ex) if ex else base
+
+
+def _missing_rgba(cmap):
+    """Color for gates with no data: the field's missing-data color, else fully transparent."""
+    ex = getattr(cmap, "extras", None)
+    c = parse_color(ex.get("missing")) if ex else None
+    return c if c is not None else (0.0, 0.0, 0.0, 0.0)
+
+
+def _colorize(cmap, vals, vmin, vmax):
+    """RGBA float32 for *vals*: the palette (optionally in flat color blocks), then the exceeded color outside
+    vmin..vmax (the field's own, else the View > Display colors mask), then the field's emphasis band on top."""
+    v = np.asarray(vals, dtype="float32")
+    span = (vmax - vmin) or 1.0
+    t = np.nan_to_num((v - vmin) / span, nan=0.0)
+    t = np.clip(t, 0.0, 1.0)
+    st = _CMAP_STYLE
+    ex = getattr(cmap, "extras", None)
+    if st["solid"] and not getattr(getattr(cmap, "base", cmap), "own_steps", False):
+        n = max(2, int(st["steps"]))
+        t = (np.minimum(np.floor(t * n), n - 1) + 0.5) / n
+    rgba = np.asarray(cmap(t), dtype="float32")
+    over_c = parse_color(ex.get("exceed")) if ex else None
+    if over_c is None and st["over_on"]:
+        over_c = _hex_rgba(st["over"])
+    if over_c is not None:
+        over = v > vmax
+        if vmin == -vmax or (ex and over_c is not None and ex.get("exceed")):
+            over = over | (v < vmin)
+        if np.any(over):
+            rgba[over] = over_c
+    if ex and float(ex.get("emin", 0)) < float(ex.get("emax", 0)):
+        ec = parse_color(ex.get("emph"))
+        if ec is not None:
+            band = (v >= float(ex["emin"])) & (v <= float(ex["emax"]))
+            if np.any(band):
+                rgba[band] = ec
+    return rgba
+
+
+def _styled_colorbar_cmap(cmap):
+    """The colormap as the PPI shows it: stepped into flat blocks when 'solid' is on."""
+    cmap = getattr(cmap, "base", cmap)
+    if not _CMAP_STYLE["solid"] or getattr(cmap, "own_steps", False):
+        return cmap
+    n = max(2, int(_CMAP_STYLE["steps"]))
+    cm = resolve_cmap(getattr(cmap, "base", cmap))
+    return mcolors.ListedColormap([cm((i + 0.5) / n) for i in range(n)], name=getattr(cm, "name", "cmap") + "_solid")
+
+
 def _data_to_rgba(data: np.ndarray, cmap, vmin: float, vmax: float,
                   dtype=np.float32) -> np.ndarray:
     """Map a sweep data array to RGBA.
@@ -1036,12 +1252,15 @@ def _data_to_rgba(data: np.ndarray, cmap, vmin: float, vmax: float,
     """
     arr = np.asarray(data, dtype="float32")
     flat = arr.ravel()
-    norm = mcolors.Normalize(vmin=vmin, vmax=vmax, clip=True)
-    rgba = np.asarray(cmap(norm(np.nan_to_num(flat, nan=vmin))), dtype="float32")
+    rgba = _colorize(cmap, np.nan_to_num(flat, nan=vmin), vmin, vmax)
     nan_mask = ~np.isfinite(flat)
     if hasattr(data, "mask"):
         nan_mask |= np.asarray(data.mask).ravel()
-    rgba[nan_mask, 3] = 0.0
+    mc = _missing_rgba(cmap)
+    if mc[3] > 0:
+        rgba[nan_mask] = mc
+    else:
+        rgba[nan_mask, 3] = 0.0
     rgba = rgba.reshape(arr.shape + (4,))
     if dtype == np.uint8:
         return np.clip(np.rint(rgba * 255.0), 0, 255).astype("uint8")
@@ -1052,6 +1271,45 @@ def _data_to_face_colors(data: np.ndarray, cmap, vmin: float,
                           vmax: float) -> np.ndarray:
     rgba = _data_to_rgba(data, cmap, vmin, vmax, dtype=np.float32).reshape(-1, 4)
     return np.repeat(rgba, 2, axis=0)
+
+
+def _tex_style(cmap, vmin, vmax):
+    """What the polar-texture shader needs to color values exactly the way _colorize() does: a 1024-bin palette over
+    vmin..vmax (the cmap's own colors, in flat blocks when 'solid' is on), the missing-data color, the exceeded
+    color, and the emphasis band."""
+    base = getattr(cmap, "base", cmap)
+    n = _pt.LUT_N
+    cen = vmin + (np.arange(n, dtype="float64") + 0.5) / n * (vmax - vmin)
+    lut = _colorize(base, cen.astype("float32"), vmin, vmax)
+    ex = getattr(cmap, "extras", None)
+    st = _CMAP_STYLE
+    over_c = parse_color(ex.get("exceed")) if ex else None
+    if over_c is None and st["over_on"]:
+        over_c = _hex_rgba(st["over"])
+    over_lo = bool(over_c is not None and (vmin == -vmax or (ex and ex.get("exceed"))))
+    emph = None
+    if ex and float(ex.get("emin", 0)) < float(ex.get("emax", 0)):
+        ec = parse_color(ex.get("emph"))
+        if ec is not None:
+            emph = {"rgba": ec, "lo": float(ex["emin"]), "hi": float(ex["emax"])}
+    return {"lut": lut, "vmin": float(vmin), "vmax": float(vmax) if vmax != vmin else float(vmin) + 1.0,
+            "missing": _missing_rgba(cmap), "over": over_c, "over_lo": over_lo, "emph": emph}
+
+
+def _tex_product(sweep, data, cmap, vmin, vmax):
+    """Render product for the polar-texture path, or None when this sweep has to use the mesh."""
+    if _pt is None or not _TEXTURE_RENDER or getattr(sweep, "scan_type", "ppi") == "rhi":
+        return None
+    edges = _pt.polar_edges(sweep.azimuth, sweep.ranges)
+    if edges is None:
+        return None
+    return {"mode": "tex", "sweep": sweep, "edges": edges, "values": _pt.texture_values(data),
+            "style": _tex_style(cmap, vmin, vmax), "cmap": cmap}
+
+
+HOVER_FONT_SIZE = 8       # vispy text, like the ring / tick labels (those are 7)
+HOVER_LINE_PX = 14.0
+HOVER_CHAR_PX = 6.4
 
 
 class PPIPolarTransform(BaseTransform):
@@ -1083,20 +1341,22 @@ class PPIPolarTransform(BaseTransform):
 
 
 def _build_ring_lines(max_range_km: float, ring_interval_km: float,
-                      az_interval_deg: float):
+                      az_interval_deg: float, parts: str = "both"):
+    """Range rings and azimuth spokes; parts = "both", "rings" or "az" picks which to build."""
     segments = []
     theta = np.linspace(0.0, 2.0 * math.pi, 361, dtype="float32")
     r = ring_interval_km
-    while r <= max_range_km * 1.01:
+    while parts != "az" and r <= max_range_km * 1.01:
         xs = r * np.sin(theta)
         ys = r * np.cos(theta)
         starts = np.column_stack([xs[:-1], ys[:-1], np.zeros(len(xs)-1, "f4")])
         ends   = np.column_stack([xs[1:],  ys[1:],  np.zeros(len(xs)-1, "f4")])
-        segments.append(starts)
-        segments.append(ends)
+        pair = np.empty((2 * len(starts), 3), dtype="f4")      # start/end interleaved: one chord per pair
+        pair[0::2], pair[1::2] = starts, ends
+        segments.append(pair)
         r += ring_interval_km
     az = 0.0
-    while az < 360.0:
+    while parts != "rings" and az < 360.0:
         ang = math.pi / 2.0 - math.radians(az)
         xe, ye = max_range_km * math.cos(ang), max_range_km * math.sin(ang)
         segments.append(np.array([[0, 0, 0]], dtype="f4"))
@@ -1116,9 +1376,7 @@ def _ring_label_positions(max_range_km: float, ring_interval_km: float):
     return labels
 
 
-# ──────────────────────────────────────────────────────────────────────────────
 # RHI geometry helpers
-# ──────────────────────────────────────────────────────────────────────────────
 
 def _build_rhi_geometry(elevations_deg: np.ndarray, ranges_m: np.ndarray):
     """Build VisPy mesh geometry for an RHI sweep.
@@ -1167,23 +1425,24 @@ def _build_rhi_geometry(elevations_deg: np.ndarray, ranges_m: np.ndarray):
 
 
 def _build_rhi_ring_lines(max_range_km: float, ring_interval_km: float,
-                           el_interval_deg: float):
+                           el_interval_deg: float, parts: str = "both"):
     """Quarter-circle range arcs and elevation spokes for an RHI display."""
     segments = []
     el_angles = np.linspace(0.0, 0.5 * math.pi, 181, dtype="float32")
 
     r = ring_interval_km
-    while r <= max_range_km * 1.01:
+    while parts != "az" and r <= max_range_km * 1.01:
         xs = r * np.cos(el_angles)
         ys = r * np.sin(el_angles)
         starts = np.column_stack([xs[:-1], ys[:-1], np.zeros(len(xs) - 1, "f4")])
         ends   = np.column_stack([xs[1:],  ys[1:],  np.zeros(len(xs) - 1, "f4")])
-        segments.append(starts)
-        segments.append(ends)
+        pair = np.empty((2 * len(starts), 3), dtype="f4")      # start/end interleaved: one chord per pair
+        pair[0::2], pair[1::2] = starts, ends
+        segments.append(pair)
         r += ring_interval_km
 
     el = 0.0
-    while el <= 90.0:
+    while parts != "rings" and el <= 90.0:
         ang = math.radians(el)
         xe, ye = max_range_km * math.cos(ang), max_range_km * math.sin(ang)
         segments.append(np.array([[0, 0, 0]], dtype="f4"))
@@ -1191,6 +1450,43 @@ def _build_rhi_ring_lines(max_range_km: float, ring_interval_km: float,
         el += el_interval_deg
 
     return np.vstack(segments) if segments else np.zeros((2, 3), dtype="f4")
+
+
+def _dash_pairs(pts, max_range_km, style):
+    """Break start/end segment pairs (the layout the ring builders return) into dashes or dots.
+
+    The pattern is laid along each continuous chain (a ring, or one spoke) and sized from the maximum
+    range, so it looks the same for every radar scale. style "solid" (or anything unknown) returns pts."""
+    if style not in ("dashed", "dotted") or len(pts) < 2:
+        return pts
+    dash, gap = ((max_range_km / 70.0, max_range_km / 140.0) if style == "dashed"
+                 else (max_range_km / 450.0, max_range_km / 110.0))
+    period = dash + gap
+    a = np.asarray(pts[0::2, :2], dtype="float64")
+    b = np.asarray(pts[1::2, :2], dtype="float64")
+    n = min(len(a), len(b))
+    a, b = a[:n], b[:n]
+    seg = np.hypot(*(b - a).T)
+    cont = np.zeros(n, bool)
+    cont[1:] = np.all(np.abs(a[1:] - b[:-1]) < 1e-3, axis=1)           # segment continues the previous one
+    start = np.cumsum(seg) - seg
+    chain = np.cumsum(~cont) - 1
+    first = np.flatnonzero(~cont)
+    d0 = start - start[first][chain]                                    # distance along its own chain
+    m = np.clip(np.ceil(seg / (min(dash, gap) / 2.0)), 1, 2000).astype(int)
+    idx = np.repeat(np.arange(n), m)
+    k = np.arange(len(idx)) - np.repeat(np.cumsum(m) - m, m)
+    t0, t1 = k / m[idx], (k + 1) / m[idx]
+    mid = d0[idx] + seg[idx] * (t0 + t1) * 0.5
+    keep = (mid % period) < dash
+    idx, t0, t1 = idx[keep], t0[keep], t1[keep]
+    d = (b - a)[idx]
+    p0 = a[idx] + d * t0[:, None]
+    p1 = a[idx] + d * t1[:, None]
+    out = np.zeros((2 * len(idx), 3), dtype="float32")
+    out[0::2, :2] = p0
+    out[1::2, :2] = p1
+    return out if len(out) else np.zeros((0, 3), dtype="float32")
 
 
 def _rhi_ring_label_positions(max_range_km: float, ring_interval_km: float):
@@ -1203,9 +1499,7 @@ def _rhi_ring_label_positions(max_range_km: float, ring_interval_km: float):
     return labels
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # Brush throttle — caps drag-event rate to ~30 fps so the UI stays responsive
-# ══════════════════════════════════════════════════════════════════════════════
 
 class BrushThrottle(brushes.BrushThrottle):
     """Kept as an alias for backward compatibility — implementation now
@@ -1213,9 +1507,7 @@ class BrushThrottle(brushes.BrushThrottle):
     pass
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # PPICanvas — VisPy canvas embedded in Tkinter
-# ══════════════════════════════════════════════════════════════════════════════
 
 def _nice_tick_step(span_km: float, target: int = 8) -> float:
     """1-2-5 tick interval giving roughly `target` ticks across `span_km`."""
@@ -1283,9 +1575,10 @@ class PPICanvas:
         self._app   = app
         self.panel  = panel   # owning PanelState (None for legacy single-panel use)
 
+        ap = self._ap()
         self._vcanvas = SceneCanvas(
             keys=None,
-            bgcolor=PLOT_BG,
+            bgcolor=ap["bg"],
             parent=parent_frame,
             create_native=True,
         )
@@ -1322,30 +1615,54 @@ class PPICanvas:
         self._image.set_gl_state("translucent", depth_test=False)
         self._image.visible = False
 
+        self._tex = None                  # polar-texture visual (None when unavailable)
+        self._tex_mode = False            # True while the texture, not the mesh, is on screen
+        self._tex_edges_sig = None
+        self._tex_style_now = None
+        if _pt is not None and _TEXTURE_RENDER and not _RASTER_RENDER:
+            try:
+                self._tex = _pt.PolarSweep(parent=self._view.scene)
+                self._tex.visible = False
+            except Exception as e:
+                _pt.FAIL["reason"] = "could not create the texture visual: %s: %s" % (type(e).__name__, e)
+                self._tex = None
+        self._raster = _pr.RasterState() if (_RASTER_RENDER and _pt is not None) else None
+        self._ras_job = None
+        self._ras_key = None
+        self._polar_draw = self._tex is not None or self._raster is not None     # a polar product can be shown
+
         self._rings = visuals.Line(
             connect="segments",
-            color=(1.0, 1.0, 1.0, 0.22),
-            width=1.0,
+            color=_hex_rgba(ap["ring"], 1.0),
+            width=ap["ring_width"],
+            parent=self._view.scene,
+        )
+        self._azlines = visuals.Line(
+            connect="segments",
+            color=_hex_rgba(ap["az"], 1.0),
+            width=ap["az_width"],
             parent=self._view.scene,
         )
         self._ring_texts: list[visuals.Text] = []
 
         # Dynamic '+' tick marks and edge labels (see compute_tick_layout).
         self._tick_lines = visuals.Line(
-            connect="segments", color=(1.0, 1.0, 1.0, 1.0), width=1.0,
+            connect="segments", color=_hex_rgba(ap["tick"]), width=1.0,
             parent=self._view.scene)
         self._tick_lines.visible = False
         self._tick_ytxt = visuals.Text(
-            text=["0"], pos=np.zeros((1, 3), dtype="float32"), color="white",
+            text=["0"], pos=np.zeros((1, 3), dtype="float32"), color=_hex_rgba(ap["tick"]),
             font_size=7, anchor_x="left", anchor_y="center",
             parent=self._view.scene)
         self._tick_xtxt = visuals.Text(
-            text=["0"], pos=np.zeros((1, 3), dtype="float32"), color="white",
+            text=["0"], pos=np.zeros((1, 3), dtype="float32"), color=_hex_rgba(ap["tick"]),
             font_size=7, anchor_x="center", anchor_y="top",
             parent=self._view.scene)
         self._tick_ytxt.visible = False
         self._tick_xtxt.visible = False
         self._tick_job = None
+        self._view_hooks = []                 # callables run after every view change (zoom / pan / resize)
+        self._view_hooks.append(lambda: self._ras_refresh())          # raster drawing: fill the image for the new view
         self._preview_markers = None
 
         # Colorbar overlay: drawn in screen pixels on top of the radar view,
@@ -1359,6 +1676,23 @@ class PPICanvas:
         self._cb_img.order = 100
         self._cb_img.visible = False
         self._cb_h = 0
+
+        # Ctrl-hold cursor readout: a boxed list drawn in screen pixels (same vispy text as the ring / tick labels).
+        self._hover_bg = visuals.Rectangle(center=(0, 0), width=10, height=10, color=(1.0, 1.0, 1.0, 0.88),
+                                           border_color=(0.0, 0.0, 0.0, 0.9), parent=self._vcanvas.scene)
+        self._hover_bg.set_gl_state("translucent", depth_test=False)
+        self._hover_bg.order = 101
+        self._hover_bg.visible = False
+        self._hover_txt = visuals.Text(text=[" "], pos=np.zeros((1, 3), dtype="float32"), color=(0.0, 0.0, 0.0, 1.0),
+                                       font_size=HOVER_FONT_SIZE, anchor_x="left", anchor_y="center",
+                                       parent=self._vcanvas.scene)
+        self._hover_txt.set_gl_state("translucent", depth_test=False)
+        self._hover_txt.order = 102
+        self._hover_txt.visible = False
+        try:
+            self._vcanvas.native.bind("<Leave>", lambda e: self.hide_hover(), add="+")
+        except Exception:
+            pass
         try:
             self._vcanvas.events.resize.connect(lambda ev: self._place_colorbar())
         except Exception:
@@ -1411,6 +1745,13 @@ class PPICanvas:
             size=7,
         )
         self._boundary_markers.visible = False
+        # Selected-bin marker (double-click on the radar): a black box over a thin white halo so it shows on any color.
+        self._bin_halo = visuals.Line(connect="strip", color=(1.0, 1.0, 1.0, 0.75), width=5.0, parent=self._view.scene)
+        self._bin_box = visuals.Line(connect="strip", color=(0.0, 0.0, 0.0, 1.0), width=2.5, parent=self._view.scene)
+        self._bin_halo.visible = False
+        self._bin_box.visible = False
+        self._bin_halo.order = 9
+        self._bin_box.order = 10
 
         self._sweep      = None
         self._verts      = None
@@ -1438,6 +1779,7 @@ class PPICanvas:
 
         w = self._vcanvas.native
         w.bind("<ButtonPress-1>",   self._on_press)
+        w.bind("<Double-Button-1>", self._on_double)
         w.bind("<B1-Motion>",       self._on_drag)
         w.bind("<ButtonRelease-1>", self._on_release)
         w.bind("<ButtonPress-3>",   self._on_right_click)
@@ -1451,7 +1793,6 @@ class PPICanvas:
         w.bind("<Shift-Button-4>",   lambda e: self._on_shift_scroll_dir(e, +1))
         w.bind("<Shift-Button-5>",   lambda e: self._on_shift_scroll_dir(e, -1))
 
-    # ── Sweep update ──────────────────────────────────────────────────────────
 
     def update_sweep(self, sweep, field_name: str,
                      vmin: float, vmax: float, cmap,
@@ -1485,7 +1826,14 @@ class PPICanvas:
         else:
             data = np.full((nrays, ngates), np.nan, dtype="float32")
 
-        # Always use the mesh path. True per-ray azimuths from the file are used
+        tex = _tex_product(sweep, data, cmap, vmin, vmax) if self._polar_draw else None
+        if tex is not None and self._show_tex(tex):
+            self._update_overlays(max_range_km, ring_interval_km, az_interval_deg,
+                                  show_rings, show_azimuths)
+            return
+        self._hide_tex()
+
+        # The mesh path. True per-ray azimuths from the file are used
         # directly via _build_ppi_geometry, which is correct for all data sources.
         use_image = False
         if is_rhi or not use_image:
@@ -1534,6 +1882,13 @@ class PPICanvas:
         self._max_range = max_range_km
         self._is_rhi = render["mode"] == "rhi"
 
+        if render["mode"] == "tex" and self._polar_draw and self._show_tex(render):
+            self._update_overlays(max_range_km, ring_interval_km, az_interval_deg,
+                                  show_rings, show_azimuths)
+            return
+        if render["mode"] == "tex":                         # texture unavailable here: draw the mesh instead
+            render = self._mesh_render_for(render)
+        self._hide_tex()
         if render["mode"] == "image":
             self._mesh.visible = False
             self._image.visible = True
@@ -1558,6 +1913,126 @@ class PPICanvas:
 
         self._update_overlays(max_range_km, ring_interval_km, az_interval_deg,
                               show_rings, show_azimuths)
+
+    def _show_tex(self, render) -> bool:
+        """Put a polar-texture render product on screen. False (and nothing changed) if the GPU path fails."""
+        if self._raster is not None:
+            return self._show_raster(render)
+        try:
+            e = render["edges"]
+            sig = (e["az"].tobytes(), e["rg"].tobytes(), e["rev"])
+            if sig != self._tex_edges_sig:
+                self._tex.set_edges(e)
+                self._tex_edges_sig = sig
+            self._tex.set_values(render["values"])
+            self._tex.set_style(render["style"])
+        except Exception as e:
+            _pt.FAIL["reason"] = "texture upload failed, using the mesh: %s: %s" % (type(e).__name__, e)
+            self._tex_edges_sig = None
+            try:                                   # the GPU cannot do this: stay on the mesh from here on
+                self._tex.visible = False
+            except Exception:
+                pass
+            self._tex = None
+            self._polar_draw = False
+            return False
+        self._tex_style_now = render["style"]
+        self._tex.visible = True
+        self._tex_mode = True
+        self._mesh.visible = False
+        self._image.visible = False
+        self._image_rgba = None
+        self._image_shape = None
+        self._face_colors = None
+        self._color_vbo = None
+        self._unshared_colors = None
+        self._verts = self._faces = None
+        self._geom_key = None
+        return True
+
+    # ── CPU raster drawing (GURT_RENDER=raster; after SoloII, see polar_raster.py) ────────────────────────
+    def _show_raster(self, render) -> bool:
+        """Draw a polar product from an image the size of the view, filled on the CPU. False if that fails."""
+        try:
+            r = self._raster
+            r.set_edges(render["edges"])
+            r.set_values(render["values"])
+            r.set_style(render["style"])
+            self._tex_mode = True
+            self._ras_key = None
+            self._ras_refresh(force=True)                 # no size yet: the view-change hook draws it once there is one
+        except Exception as e:
+            _pt.FAIL["reason"] = "raster drawing failed, using the mesh: %s: %s" % (type(e).__name__, e)
+            self._raster = None
+            self._polar_draw = False
+            self._tex_mode = False
+            return False
+        self._tex_style_now = render["style"]
+        self._mesh.visible = False
+        self._image.visible = True
+        self._image_rgba = None
+        self._image_shape = None
+        self._face_colors = None
+        self._color_vbo = None
+        self._unshared_colors = None
+        self._verts = self._faces = None
+        self._geom_key = None
+        return True
+
+    def _ras_refresh(self, force=False):
+        """Fill the raster image for the view on screen now. False when there is nothing to draw yet."""
+        self._ras_job = None
+        r = self._raster
+        if r is None or not self._tex_mode or r.edges is None:
+            return False
+        rect = self._visible_rect()
+        if rect is None:
+            return False
+        w, h = self._canvas_size()
+        x0, x1, _y0, y1 = rect
+        px = (x1 - x0) / float(w)
+        if not px > 0.0:
+            return False
+        key = (round(x0, 6), round(y1, 6), round(px, 9), w, h)
+        if not force and key == self._ras_key:
+            return True
+        rgba = r.image(x0, y1, px, w, h)
+        self._image.clim = (0, 255)
+        self._image.set_data(rgba)
+        self._image.transform = STTransform(scale=(px, -px), translate=(x0, y1))      # image row 0 is the top of the view
+        self._image.visible = True
+        self._ras_key = key
+        self._vcanvas.update()
+        return True
+
+    def _patch_raster(self, ai_arr, gi_arr, vals, cmap, vmin, vmax, draw=True):
+        r = self._raster
+        cur = self._tex_style_now
+        want_vmax = float(vmax) if vmax != vmin else float(vmin) + 1.0
+        if cur is None or cur["vmin"] != float(vmin) or cur["vmax"] != want_vmax:
+            self._tex_style_now = _tex_style(cmap, vmin, vmax)
+            r.set_style(self._tex_style_now)
+        v = np.asarray(vals, dtype="float32")
+        r.patch(np.asarray(ai_arr, dtype=np.int64), np.asarray(gi_arr, dtype=np.int64),
+                np.where(np.isfinite(v), v, _pt.MISSING).astype("float32"))
+        self._ras_refresh(force=True)
+
+    def _hide_tex(self):
+        if self._tex is not None and self._tex_mode:
+            self._tex.visible = False
+        if self._raster is not None and self._tex_mode:
+            self._image.visible = False
+        self._tex_mode = False
+
+    def _mesh_render_for(self, render):
+        """A mesh render product for the sweep of a texture product (used when the texture cannot be shown)."""
+        sweep = render["sweep"]
+        verts, faces = _build_ppi_geometry(sweep.azimuth, sweep.ranges)
+        vals = render["values"]
+        data = np.where(vals < -1.0e29, np.nan, vals)
+        st = render["style"]
+        return {"mode": "ppi", "sweep": sweep, "geom_key": None, "verts": verts, "faces": faces,
+                "face_colors": _data_to_face_colors(data, render["cmap"], st["vmin"], st["vmax"])}
 
     def _set_image_rgba(self, rgba: np.ndarray):
         """Upload an already-colormapped RGBA image to the PPI ImageVisual."""
@@ -1626,30 +2101,81 @@ class PPICanvas:
             translate=(r0_km, 360.0 - da_deg),
         )
 
+    def _ap(self):
+        return getattr(self._app, "appearance", None) or DEFAULT_APPEARANCE
+
+    def apply_colors(self):
+        """Re-color background, rings, azimuth lines, ticks and ring labels from the app's appearance."""
+        ap = self._ap()
+        try:
+            self._vcanvas.bgcolor = ap["bg"]
+        except Exception:
+            pass
+        for vis, key, a, wkey in ((self._rings, "ring", 1.0, "ring_width"), (self._azlines, "az", 1.0, "az_width"),
+                                  (self._tick_lines, "tick", 1.0, None)):
+            try:
+                if wkey:
+                    vis.set_data(color=_hex_rgba(ap[key], a), width=ap[wkey])
+                else:
+                    vis.set_data(color=_hex_rgba(ap[key], a))
+            except Exception:
+                pass
+        args = getattr(self, "_overlay_args", None)         # a changed line style needs new geometry
+        if args is not None:
+            self._update_overlays(*args)
+        for _a, _k in (("_ring_lbl", "ring"), ("_azlbl_e", "az"), ("_azlbl_w", "az")):
+            _t = getattr(self, _a, None)
+            if _t is not None:
+                try:
+                    _t.color = _hex_rgba(ap[_k], 1.0)
+                except Exception:
+                    pass
+        self._ring_view_key = None
+        try:
+            self._update_ring_view()
+        except Exception:
+            pass
+        for t in (self._tick_ytxt, self._tick_xtxt):
+            try:
+                t.color = _hex_rgba(ap["tick"])
+            except Exception:
+                pass
+        for t in self._ring_texts:
+            try:
+                t.color = _hex_rgba(ap["ring"], 1.0)
+            except Exception:
+                pass
+        self._vcanvas.update()
+
     def _update_overlays(self, max_range_km, ring_interval_km,
                          az_interval_deg, show_rings, show_azimuths):
         is_rhi = getattr(self, "_is_rhi", False)
         self._schedule_ticks()
+        self._overlay_args = (max_range_km, ring_interval_km, az_interval_deg, show_rings, show_azimuths)
+        ap = self._ap()
         overlay_key = (bool(is_rhi), float(max_range_km), float(ring_interval_km),
-                       float(az_interval_deg), bool(show_rings), bool(show_azimuths))
+                       float(az_interval_deg), bool(show_rings), bool(show_azimuths),
+                       ap["ring_style"], ap["az_style"])
         if self._overlay_key == overlay_key:
             return
         self._overlay_key = overlay_key
 
-        if is_rhi:
-            ri  = ring_interval_km if show_rings    else 1e9
-            eli = az_interval_deg  if show_azimuths else 90.0
-            pts = _build_rhi_ring_lines(max_range_km, ri, eli)
-        else:
-            ri  = ring_interval_km if show_rings    else 1e9
-            azi = az_interval_deg  if show_azimuths else 360.0
-            pts = _build_ring_lines(max_range_km, ri, azi)
-
-        if len(pts) > 1:
-            self._rings.set_data(pts)
-            self._rings.visible = True
-        else:
-            self._rings.visible = False
+        if not is_rhi:
+            self._overlay_key = None           # PPI rings follow the view; _update_ring_view caches on its own key
+            self._ring_view_key = None
+            self._update_ring_view()
+            return
+        build = _build_rhi_ring_lines
+        for vis, part, show, skey in ((self._rings, "rings", show_rings, "ring_style"),
+                                      (self._azlines, "az", show_azimuths, "az_style")):
+            pts = build(max_range_km, ring_interval_km, az_interval_deg, part) if show else None
+            if pts is not None:
+                pts = _dash_pairs(pts, max_range_km, ap[skey])
+            if pts is not None and len(pts) > 2:
+                vis.set_data(pts)
+                vis.visible = True
+            else:
+                vis.visible = False
 
         for t in self._ring_texts:
             t.parent = None
@@ -1666,17 +2192,119 @@ class PPICanvas:
                 t = visuals.Text(
                     txt,
                     pos=[x_km + 0.5, y_km, 0],
-                    color=(1, 1, 1, 0.55),
+                    color=_hex_rgba(self._ap()["ring"], 1.0),
                     font_size=7,
                     anchor_x="left",
                     parent=self._view.scene,
                 )
                 self._ring_texts.append(t)
 
-    # ── Edit preview (gates an edit would remove) ─────────────────────────────
+    def _visible_rect(self):
+        """(x0, x1, y0, y1) of the scene (km) currently on this canvas, or None before it is sized."""
+        w, h = self._canvas_size()
+        if w <= 2 or h <= 2:
+            return None
+        xa, ya = self._canvas_to_scene(0, 0)
+        xb, yb = self._canvas_to_scene(w, h)
+        return min(xa, xb), max(xa, xb), min(ya, yb), max(ya, yb)
+
+    def _ring_text(self, attr, anchor_x, anchor_y):
+        t = getattr(self, attr, None)
+        if t is None:
+            t = visuals.Text("", pos=np.zeros((1, 3), "f4"), color=_hex_rgba(self._ap()["ring"], 1.0), font_size=7,
+                             anchor_x=anchor_x, anchor_y=anchor_y, parent=self._view.scene)
+            setattr(self, attr, t)
+        t.anchors = (anchor_x, anchor_y)
+        return t
+
+    def _set_texts(self, attr, items, anchor_x, anchor_y, color):
+        t = self._ring_text(attr, anchor_x, anchor_y)
+        if not items:
+            t.visible = False
+            return
+        t.text = [s for _, _, s in items]
+        t.pos = np.array([[x, y, 0.0] for x, y, _ in items], dtype="float32")
+        t.color = color
+        t.visible = True
+
+    def _update_ring_view(self):
+        """PPI range rings, azimuth lines and their labels for the visible part of the scene (SOLO3 style: arcs
+        cut to the view with facets sized in pixels, spokes from the first ring, labels kept on screen)."""
+        if getattr(self, "_is_rhi", False) or getattr(self, "_overlay_args", None) is None:
+            return
+        max_range_km, ring_km, az_deg, show_rings, show_az = self._overlay_args
+        rect = self._visible_rect()
+        if rect is None:
+            return
+        app = self._app
+        def _get(name, default):
+            try:
+                return getattr(app, name).get()
+            except Exception:
+                return default
+        spoke_from_ring = bool(_get("az_from_ring", True))
+        az_lab_km = float(_get("az_label_km", 0.0) or 0.0)
+        lab_mode = str(_get("ring_label_mode", "auto"))
+        lab_deg = float(_get("ring_label_deg", 0.0) or 0.0)
+        ap = self._ap()
+        w, _h = self._canvas_size()
+        kpp = (rect[1] - rect[0]) / max(w, 1)
+        key = (tuple(round(v, 4) for v in rect), float(max_range_km), float(ring_km), float(az_deg), bool(show_rings),
+               bool(show_az), spoke_from_ring, az_lab_km, lab_mode, lab_deg, ap["ring"], ap["az"], ap["ring_style"],
+               ap["az_style"], round(kpp, 6))
+        if getattr(self, "_ring_view_key", None) == key:
+            return
+        self._ring_view_key = key
+        ring_col = _hex_rgba(ap["ring"], 1.0)
+        # rings
+        radii = []
+        if show_rings and ring_km > 0:
+            r = ring_km
+            while r <= max_range_km * 1.01 and len(radii) < 2000:
+                radii.append(r)
+                r += ring_km
+        segs = []
+        for r in radii:
+            arcs = ringgeom.visible_arcs(r, rect)
+            if arcs:
+                segs.append(ringgeom.styled_ring_segments(r, arcs, kpp, style=ap["ring_style"]))
+        pts = np.vstack(segs) if segs else np.zeros((0, 3), "f4")
+        if len(pts) > 2:
+            self._rings.set_data(pts); self._rings.visible = True
+        else:
+            self._rings.visible = False
+        # azimuth lines
+        if show_az and az_deg > 0:
+            r0 = ring_km if (spoke_from_ring and ring_km > 0) else 0.0
+            sp = ringgeom.spoke_segments(az_deg, r0, max_range_km, rect, km_per_px=kpp, style=ap["az_style"])
+        else:
+            sp = np.zeros((0, 3), "f4")
+        if len(sp) > 2:
+            self._azlines.set_data(sp); self._azlines.visible = True
+        else:
+            self._azlines.visible = False
+        # ring labels: one bearing, thinned to stay readable
+        for old in getattr(self, "_ring_texts", []):
+            old.parent = None
+        self._ring_texts = []
+        if radii and lab_mode != "off":
+            bearing = ringgeom.far_corner_bearing(rect) if lab_mode == "auto" else lab_deg % 360.0
+            every = ringgeom.thin_every(ring_km, kpp)
+            items = ringgeom.ring_labels(radii, bearing, rect, every=every, interval_km=ring_km)
+            ax, ay = ringgeom.label_anchor(bearing)
+            self._set_texts("_ring_lbl", items, ax, ay, ring_col)
+        else:
+            self._set_texts("_ring_lbl", [], "left", "bottom", ring_col)
+        # azimuth labels
+        east, west = ringgeom.azimuth_labels(az_deg if show_az else 0, az_lab_km, rect)
+        acol = _hex_rgba(ap["az"], 1.0)
+        self._set_texts("_azlbl_e", east, "right", "center", acol)
+        self._set_texts("_azlbl_w", west, "left", "center", acol)
+        self._vcanvas.update()
+
 
     def set_preview_points(self, xy_km, color=(1.0, 0.1, 0.1, 1.0), size=4):
-        """Mark gate centres (N,2 scene km) with solid squares; empty/None clears."""
+        """Mark gate centers (N,2 scene km) with solid squares; empty/None clears."""
         xy = None if xy_km is None else np.asarray(xy_km, dtype="float32")
         if xy is None or xy.size == 0:
             if self._preview_markers is not None:
@@ -1691,7 +2319,6 @@ class PPICanvas:
         self._preview_markers.visible = True
         self._vcanvas.update()
 
-    # ── Dynamic tick marks ────────────────────────────────────────────────────
 
     def set_colorbar(self, img):
         """Show a transparent RGBA PIL image pinned to the bottom of the
@@ -1706,6 +2333,43 @@ class PPICanvas:
         self._cb_h = arr.shape[0]
         self._cb_img.visible = True
         self._place_colorbar()
+
+    def show_hover(self, lines, px, py):
+        """Draw the readout *lines* in a box next to canvas pixel (px, py), kept inside the canvas."""
+        if not lines:
+            self.hide_hover()
+            return
+        try:
+            cw, ch = self._vcanvas.size
+        except Exception:
+            cw, ch = 800, 600
+        lh, pad = HOVER_LINE_PX, 6.0
+        w = max(len(t) for t in lines) * HOVER_CHAR_PX + 2 * pad
+        h = len(lines) * lh + 2 * pad
+        x0, y0 = px + 16.0, py + 16.0
+        if x0 + w > cw:
+            x0 = max(2.0, px - 16.0 - w)
+        if y0 + h > ch:
+            y0 = max(2.0, py - 16.0 - h)
+        self._hover_bg.center = (x0 + w / 2.0, y0 + h / 2.0)
+        self._hover_bg.width = w
+        self._hover_bg.height = h
+        pos = np.array([[x0 + pad, y0 + pad + lh * (i + 0.5), 0.0] for i in range(len(lines))], dtype="float32")
+        self._hover_txt.text = list(lines)
+        self._hover_txt.pos = pos
+        self._hover_bg.visible = True
+        self._hover_txt.visible = True
+        self._vcanvas.update()
+
+    def hide_hover(self):
+        if getattr(self, "_hover_bg", None) is None or not self._hover_bg.visible:
+            return
+        self._hover_bg.visible = False
+        self._hover_txt.visible = False
+        try:
+            self._vcanvas.update()
+        except Exception:
+            pass
 
     def _place_colorbar(self):
         if not self._cb_h:
@@ -1729,6 +2393,17 @@ class PPICanvas:
 
     def _update_ticks(self):
         self._tick_job = None
+        try:
+            self._update_ring_view()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        for _h in list(getattr(self, "_view_hooks", [])):
+            try:
+                _h()
+            except Exception:
+                import traceback
+                traceback.print_exc()
         show = True
         interval = 0.0
         try:
@@ -1835,7 +2510,6 @@ class PPICanvas:
             except Exception:
                 return 0.0, 0.0
 
-    # ── Zoom / pan, own-panel math ───────────────────────────────────────────
     #
     # Both gestures below are computed in two parts:
     #   1. A *local* step applied to this panel's own camera, using this
@@ -1886,14 +2560,57 @@ class PPICanvas:
         self.pan_by(dfrac_x, dfrac_y)
         self._force_redraw_now()
 
-    # ── Mouse events ──────────────────────────────────────────────────────────
+
+    def set_bin_box(self, corners_km):
+        """Show the selected-bin box at the four corners (x, y km), or hide it with None."""
+        if not corners_km:
+            self._bin_box.visible = self._bin_halo.visible = False
+        else:
+            pts = list(corners_km) + [corners_km[0]]
+            arr = np.array([[x, y, 0.0] for x, y in pts], dtype="float32")
+            self._bin_halo.set_data(arr)
+            self._bin_box.set_data(arr)
+            self._bin_box.visible = self._bin_halo.visible = True
+        self._vcanvas.update()
+
+    def _on_double(self, event):
+        """Double-click: select the bin (gate) under the cursor and mark it with a black box. Never edits data."""
+        self._app._active_panel = self.panel
+        self._brush_active = False
+        self._drag_start_scene = None
+        self._dragging = False
+        x_km, y_km = self._canvas_to_scene(event.x, event.y)
+        self._app.select_bin_at(self.panel, x_km, y_km)
 
     def _on_press(self, event):
         self._app._active_panel = self.panel
+        _tt = getattr(self._app, "_taste", None)
+        if (event.state & 0x4) and _tt is not None and _tt.is_open:      # Ctrl+click: Taste Test
+            x_km, y_km = self._canvas_to_scene(event.x, event.y)
+            _tt.sample(self.panel, x_km, y_km)
+            self._brush_active     = False
+            self._drag_start_scene = None
+            self._dragging = False
+            return
         det = getattr(self._app, "_detect", None)
+        if det is not None and getattr(det, "manual_active", False):
+            x_km, y_km = self._canvas_to_scene(event.x, event.y)
+            det.manual_click(self.panel, x_km, y_km)
+            self._brush_active     = False
+            self._drag_start_scene = None
+            self._dragging = False
+            return
         if det is not None and det.box_picking:
             x_km, y_km = self._canvas_to_scene(event.x, event.y)
             det.box_press(self.panel, x_km, y_km)
+            self._brush_active     = False
+            self._drag_start_scene = None
+            self._dragging = False
+            return
+        rhi = getattr(self._app, "_rhi", None)
+        if rhi is not None and rhi.picking:
+            x_km, y_km = self._canvas_to_scene(event.x, event.y)
+            rhi.run_at(self.panel, x_km, y_km)
             self._brush_active     = False
             self._drag_start_scene = None
             self._dragging = False
@@ -2023,8 +2740,15 @@ class PPICanvas:
     def _on_right_click(self, event):
         self._app._active_panel = self.panel
         det = getattr(self._app, "_detect", None)
+        if det is not None and getattr(det, "manual_active", False) and getattr(det, "_man_pend", None) is not None:
+            det.manual_cancel()                              # drop a half-finished two-click pick
+            return
         if det is not None and det.box_picking:
             det.cancel_box()
+            return
+        rhi = getattr(self._app, "_rhi", None)
+        if rhi is not None and rhi.picking:
+            rhi._cancel_pick()
             return
         xsc = getattr(self._app, "_xsect", None)
         if xsc is not None and xsc.picking:
@@ -2056,7 +2780,11 @@ class PPICanvas:
         if _det is not None and _det._box_start is not None:
             return
         x_km, y_km = self._canvas_to_scene(event.x, event.y)
-        self._app._update_cursor(self.panel, x_km, y_km)
+        self._app._last_hover = (self.panel, event.x, event.y, x_km, y_km)
+        if event.state & 0x4:                       # Control held
+            self._app._update_cursor(self.panel, x_km, y_km, event.x, event.y)
+        else:
+            self.hide_hover()
         mode = self._app._editor_mode.get()
         if mode in EDIT_BRUSH_MODES and self._app._boundary_mode.get():
             self._brush_circle.visible = False
@@ -2076,7 +2804,6 @@ class PPICanvas:
             self._brush_circle.visible = False
         self._vcanvas.update()
 
-    # ── Boundary tool ─────────────────────────────────────────────────────────
     #
     # A lightweight "draw a polygon, then apply once" alternative to the
     # dragged circular brush. `_boundary_points` lives on the canvas (not
@@ -2264,7 +2991,7 @@ class PPICanvas:
     def patch_face_colors(self, in_brush: np.ndarray, vals: np.ndarray,
                            cmap, vmin: float, vmax: float):
         """
-        Recolour only the gates inside in_brush (shape nrays×ngates bool),
+        Recolor only the gates inside in_brush (shape nrays×ngates bool),
         using already-computed `vals` (nrays×ngates float32).
         Skips geometry rebuild and overlay update — much faster than a full refresh.
         """
@@ -2272,6 +2999,9 @@ class PPICanvas:
 
         # Find which (ray, gate) pairs are in the brush
         ai_arr, gi_arr = np.where(in_brush)
+        if self._tex_mode:
+            self._patch_tex(ai_arr, gi_arr, vals[ai_arr, gi_arr], cmap, vmin, vmax)
+            return
         if self._image.visible and self._image_rgba is not None:
             self.patch_gate_colors(ai_arr, gi_arr, vals[ai_arr, gi_arr],
                                    ngates, cmap, vmin, vmax)
@@ -2293,8 +3023,8 @@ class PPICanvas:
 
         rgba = np.zeros((len(patch_vals), 4), dtype="float32")
         if np.any(finite):
-            rgba[finite] = np.asarray(cmap(norm(patch_vals[finite])), dtype="float32")
-        # rgba[~finite] stays all-zero (alpha 0 -> masked/NaN gates invisible)
+            rgba[finite] = _colorize(cmap, patch_vals[finite], vmin, vmax)
+        rgba[~finite] = _missing_rgba(cmap)      # transparent unless the field has a missing-data color
 
         all_face_idx = np.concatenate([face_idx, face_idx + 1])
         all_rgba     = np.concatenate([rgba, rgba])
@@ -2305,10 +3035,26 @@ class PPICanvas:
                                 face_colors=self._face_colors)
         self._vcanvas.update()
 
+    def _patch_tex(self, ai_arr, gi_arr, vals, cmap, vmin, vmax, draw: bool = True):
+        """Brush edit on the texture path: rewrite the edited gates' values; the palette does the coloring."""
+        if len(ai_arr) == 0:
+            return
+        if self._raster is not None:
+            return self._patch_raster(ai_arr, gi_arr, vals, cmap, vmin, vmax, draw)
+        cur = self._tex_style_now
+        if cur is None or cur["vmin"] != float(vmin) or cur["vmax"] != (float(vmax) if vmax != vmin else float(vmin) + 1.0):
+            self._tex_style_now = _tex_style(cmap, vmin, vmax)
+            self._tex.set_style(self._tex_style_now)
+        v = np.asarray(vals, dtype="float32")
+        self._tex.patch_values(np.asarray(ai_arr, dtype=np.int64), np.asarray(gi_arr, dtype=np.int64),
+                               np.where(np.isfinite(v), v, _pt.MISSING).astype("float32"))
+        if draw:
+            self._vcanvas.update()
+
     def patch_gate_colors(self, ai_arr: np.ndarray, gi_arr: np.ndarray,
                           patch_vals: np.ndarray, ngates: int,
                           cmap, vmin: float, vmax: float, draw: bool = True):
-        """Recolour an indexed set of gates without rebuilding geometry.
+        """Recolor an indexed set of gates without rebuilding geometry.
 
         `draw` controls whether this call triggers an immediate on-screen
         repaint. Live brush painting wants draw=True (every dab should be
@@ -2322,6 +3068,9 @@ class PPICanvas:
         if len(ai_arr) == 0:
             return
 
+        if self._tex_mode:
+            self._patch_tex(ai_arr, gi_arr, patch_vals, cmap, vmin, vmax, draw)
+            return
         norm = mcolors.Normalize(vmin=vmin, vmax=vmax, clip=True)
         if self._image.visible and self._image_rgba is not None:
             ai_arr = np.asarray(ai_arr, dtype=np.int64)
@@ -2337,7 +3086,7 @@ class PPICanvas:
             finite = np.isfinite(patch_vals)
             rgba = np.zeros((len(patch_vals), 4), dtype="uint8")
             if np.any(finite):
-                patch_rgba = np.asarray(cmap(norm(patch_vals[finite])), dtype="float32")
+                patch_rgba = _colorize(cmap, patch_vals[finite], vmin, vmax)
                 rgba[finite] = np.clip(np.rint(patch_rgba * 255.0), 0, 255).astype("uint8")
             self._image_rgba[ai_arr, gi_arr] = rgba
             self._set_image_rgba(self._image_rgba)
@@ -2358,8 +3107,8 @@ class PPICanvas:
 
         rgba = np.zeros((len(patch_vals), 4), dtype="float32")
         if np.any(finite):
-            rgba[finite] = np.asarray(cmap(norm(patch_vals[finite])), dtype="float32")
-        # rgba[~finite] stays all-zero (alpha 0 -> masked/NaN gates invisible)
+            rgba[finite] = _colorize(cmap, patch_vals[finite], vmin, vmax)
+        rgba[~finite] = _missing_rgba(cmap)      # transparent unless the field has a missing-data color
 
         all_face_idx = np.concatenate([face_idx, face_idx + 1])
         all_rgba     = np.concatenate([rgba, rgba])
@@ -2375,12 +3124,10 @@ class PPICanvas:
         return self._vcanvas.render()
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # ParamColorDialog — field / colormap editor  (ported from gurt_guiv3)
-# ══════════════════════════════════════════════════════════════════════════════
 
 class ParamColorDialog(tk.Toplevel):
-    """Edit field name, vmin/vmax, colormap, and display colours for one panel."""
+    """Edit field name, vmin/vmax, colormap, and display colors for one panel."""
 
     LABEL_W = 18
 
@@ -2398,7 +3145,7 @@ class ParamColorDialog(tk.Toplevel):
 
         top = tk.Frame(self, bg=DLG_BG, pady=4, padx=6)
         top.pack(fill="x")
-        tk.Label(top, text="17 Colors", bg=DLG_BG, relief="groove",
+        tk.Label(top, text=f"{int(_CMAP_STYLE['steps']) if _CMAP_STYLE['solid'] else 10} Colors", bg=DLG_BG, relief="groove",
                  padx=8).pack(side="left", padx=4)
         tk.Button(top, text="Replot",  command=self._replot,  relief="raised",
                   bg=DLG_BG, padx=12).pack(side="left", padx=4)
@@ -2444,16 +3191,19 @@ class ParamColorDialog(tk.Toplevel):
         self._label_var   = tk.StringVar(value=label)
 
         if not isinstance(cmap_name, str):
-            cmap_name = getattr(cmap_name, 'name', 'gurt_ref')
+            cmap_name = getattr(cmap_name, 'name', 'Carbone42')
         self._cmap_var    = tk.StringVar(value=cmap_name)
 
-        self._bg_var      = tk.StringVar(value="midnightblue")
-        self._missing_var = tk.StringVar(value="darkslateblue")
-        self._exceed_var  = tk.StringVar(value="gray70")
-        self._annot_var   = tk.StringVar(value="gray90")
-        self._emph_var    = tk.StringVar(value="hotpink")
-        self._emin_var    = tk.StringVar(value="0.000")
-        self._emax_var    = tk.StringVar(value="0.000")
+        ex = {**_EXTRA_DEFAULT, **_FIELD_EXTRAS.get(fname, {})}
+        ap = getattr(parent, "appearance", DEFAULT_APPEARANCE)
+        self._bg_var      = tk.StringVar(value=ap.get("bg", "#000000"))
+        self._missing_var = tk.StringVar(value=ex["missing"] or "none")
+        self._exceed_var  = tk.StringVar(value=ex["exceed"] or (ap.get("over", "#DC3AFF") if ap.get("over_on", True) else "none"))
+        self._annot_var   = tk.StringVar(value=ex["annot"] or "white")
+        self._emph_var    = tk.StringVar(value=ex["emph"])
+        self._emin_var    = tk.StringVar(value=f"{float(ex['emin']):.3f}")
+        self._emax_var    = tk.StringVar(value=f"{float(ex['emax']):.3f}")
+        self._ncol = int(_CMAP_STYLE["steps"]) if _CMAP_STYLE["solid"] else 10   # colors in the scale (Center/Increment maths)
 
         rows = [
             ("Parameter Name",     self._fname_var,   False),
@@ -2488,9 +3238,15 @@ class ParamColorDialog(tk.Toplevel):
                 cb.grid(row=i, column=1, sticky="w", padx=4, pady=2)
                 cb.bind("<<ComboboxSelected>>", self._preview_cmap)
             else:
-                tk.Entry(right, textvariable=var, width=26,
-                         bg=DLG_ENTRY, relief="sunken"
-                         ).grid(row=i, column=1, sticky="w", padx=4, pady=2)
+                ent = tk.Entry(right, textvariable=var, width=26,
+                               bg=DLG_ENTRY, relief="sunken")
+                ent.grid(row=i, column=1, sticky="w", padx=4, pady=2)
+                if lbl in ("Center", "Increment"):
+                    ent.bind("<Return>", self._from_center_incr)
+                    ent.bind("<FocusOut>", self._from_center_incr)
+                elif lbl in ("Min", "Max"):
+                    ent.bind("<Return>", self._from_min_max)
+                    ent.bind("<FocusOut>", self._from_min_max)
 
         tk.Label(right, text="Colormap Preview:", bg=DLG_BG,
                  font=("TkDefaultFont", 8)).grid(
@@ -2502,6 +3258,34 @@ class ParamColorDialog(tk.Toplevel):
         self._draw_cmap_preview(cmap_name)
         self._cmap_var.trace_add("write", lambda *_: self._draw_cmap_preview(
             self._cmap_var.get()))
+
+    @staticmethod
+    def _num(var, default):
+        try:
+            return float(var.get())
+        except ValueError:
+            return default
+
+    def _from_center_incr(self, event=None):
+        """Min/Max = Center -/+ Increment x colors / 2 (as in solo3)."""
+        ctr = self._num(self._ctr_var, 0.0)
+        inc = self._num(self._inc_var, 0.0)
+        if inc <= 0:
+            return
+        half = inc * self._ncol / 2.0
+        self._vmin_var.set(f"{ctr - half:g}")
+        self._vmax_var.set(f"{ctr + half:g}")
+
+    def _from_min_max(self, event=None):
+        """Center = midpoint, Increment = range / colors."""
+        lo, hi = self._num(self._vmin_var, None), self._num(self._vmax_var, None)
+        if lo is None or hi is None:
+            return
+        if lo > hi:
+            lo, hi = hi, lo
+            self._vmin_var.set(f"{lo:g}"); self._vmax_var.set(f"{hi:g}")
+        self._ctr_var.set(f"{(lo + hi) / 2:.3f}")
+        self._inc_var.set(f"{(hi - lo) / self._ncol:.3f}")
 
     def _draw_cmap_preview(self, name):
         c = self._cmap_canvas
@@ -2517,6 +3301,13 @@ class ParamColorDialog(tk.Toplevel):
             pass
 
     def _preview_cmap(self, event=None):
+        pr = _pal_range(self._cmap_var.get().strip())
+        if pr is not None:
+            lo, hi = pr
+            self._vmin_var.set(f"{lo:g}")
+            self._vmax_var.set(f"{hi:g}")
+            self._ctr_var.set(f"{(lo + hi) / 2:.3f}")
+            self._inc_var.set(f"{(hi - lo) / 10:.3f}")
         self._draw_cmap_preview(self._cmap_var.get())
 
     def _list_select(self, event=None):
@@ -2530,7 +3321,7 @@ class ParamColorDialog(tk.Toplevel):
             self._vmin_var.set(str(mn))
             self._vmax_var.set(str(mx))
             self._label_var.set(lbl)
-            cname = cm if isinstance(cm, str) else getattr(cm, 'name', 'gurt_ref')
+            cname = cm if isinstance(cm, str) else getattr(cm, 'name', 'Carbone42')
             self._cmap_var.set(cname)
             self._ctr_var.set(f"{(mn+mx)/2:.3f}")
             self._inc_var.set(f"{(mx-mn)/10:.3f}")
@@ -2543,7 +3334,55 @@ class ParamColorDialog(tk.Toplevel):
         except: vmin = -50
         try:    vmax = float(self._vmax_var.get())
         except: vmax = 50
+        self._store_extras(fname)
         return fname, label, vmin, vmax, cname
+
+    def _store_extras(self, fname):
+        """Exceeded / missing / emphasis / annotation colors go to the field; background to View > Display colors."""
+        bad = [n for n, v in (("Exceeded", self._exceed_var), ("Missing Data", self._missing_var),
+                              ("Annotation", self._annot_var), ("Emphasis", self._emph_var),
+                              ("Background", self._bg_var))
+               if v.get().strip().lower() not in ("", "none") and parse_color(v.get()) is None]
+        if bad:
+            messagebox.showwarning("Colors", "Not a color name or #RRGGBB: " + ", ".join(bad) + " (left unchanged)",
+                                   parent=self)
+        def good(var, keep):
+            t = var.get().strip()
+            return t if (t.lower() in ("", "none") or parse_color(t) is not None) else keep
+        prev = _FIELD_EXTRAS.get(fname, _EXTRA_DEFAULT)
+        ap = getattr(self.master, "appearance", None)
+        exceed = good(self._exceed_var, prev["exceed"])
+        # Exceeded color equal to the global mask color (or 'none' with the mask off) needs no per-field override.
+        glob = (ap or DEFAULT_APPEARANCE).get("over", "#DC3AFF")
+        if exceed and exceed.lower() == str(glob).lower():
+            exceed = None
+        if exceed and exceed.lower() == "none":
+            exceed = None
+            if ap is not None and ap.get("over_on", True):
+                ap["over_on"] = False
+        set_field_extras(fname, {
+            "exceed": exceed,
+            "missing": good(self._missing_var, prev["missing"]),
+            "annot": (None if good(self._annot_var, prev["annot"]).lower() == "white" else good(self._annot_var, prev["annot"])),
+            "emph": good(self._emph_var, prev["emph"]) or "hotpink",
+            "emin": self._num(self._emin_var, 0.0),
+            "emax": self._num(self._emax_var, 0.0)})
+        save_field_extras()
+        bg = good(self._bg_var, None)
+        if ap is not None and bg and parse_color(bg) is not None and bg != ap.get("bg"):
+            ap["bg"] = mcolors.to_hex(parse_color(bg)).upper()
+            try:
+                save_appearance(ap)
+            except Exception:
+                pass
+        if ap is not None and hasattr(self.master, "apply_appearance"):
+            try:
+                self.master.apply_appearance()
+                self.master._clear_render_cache()
+                for pn in self.master.panels:
+                    pn._cb_key = None
+            except Exception:
+                pass
 
     def _replot(self):
         self.on_apply(self.slot, *self._collect())
@@ -2553,9 +3392,7 @@ class ParamColorDialog(tk.Toplevel):
         self.destroy()
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # DuplicateFieldDialog  (ported from gurt_guiv3)
-# ══════════════════════════════════════════════════════════════════════════════
 
 class DuplicateFieldDialog(tk.Toplevel):
     """Modal dialog: choose a source field and type a destination name."""
@@ -2563,7 +3400,7 @@ class DuplicateFieldDialog(tk.Toplevel):
     def __init__(self, parent, available_fields, on_apply):
         super().__init__(parent)
         self.on_apply = on_apply
-        self.title("Duplicate Field")
+        self.title("GURT-edit — Duplicate Field")
         self.configure(bg=DLG_BG)
         self.resizable(False, False)
         self.transient(parent)
@@ -2598,9 +3435,7 @@ class DuplicateFieldDialog(tk.Toplevel):
         self.destroy()
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # EditorPanel — floating brush toolbar  (ported from gurt_guiv3)
-# ══════════════════════════════════════════════════════════════════════════════
 
 class EditorPanel(tk.Toplevel):
     """
@@ -2617,7 +3452,7 @@ class EditorPanel(tk.Toplevel):
     def __init__(self, app: "GURTVispy"):
         super().__init__(app)
         self.app = app
-        self.title("GURT Editor")
+        self.title("GURT-edit")
         self.configure(bg=DLG_BG)
         self.resizable(False, False)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -2637,7 +3472,7 @@ class EditorPanel(tk.Toplevel):
 
         hdr = tk.Frame(self, bg="#0d0d3a")
         hdr.pack(fill="x")
-        tk.Label(hdr, text="GURT Editor Panel", bg="#0d0d3a", fg="white",
+        tk.Label(hdr, text="GURT-edit", bg="#0d0d3a", fg="white",
                  font=("TkDefaultFont", 10, "bold"), pady=5).pack()
 
         mode_frame = tk.LabelFrame(self, text=" Mode ", bg=DLG_BG, fg=DLG_FG,
@@ -2666,7 +3501,7 @@ class EditorPanel(tk.Toplevel):
         # checkbox is on — that's all decided in one place by
         # _refresh_layout(), called once at the end of _build() and again
         # on every mode/boundary-toggle change. This is what makes a tool
-        # you're not using disappear instead of just greying out.
+        # you're not using disappear instead of just graying out.
 
         # Boundary tool (works with whichever of the 4 edit tools above is
         # selected — applies the same edit math, but to a clicked polygon
@@ -2800,10 +3635,10 @@ class EditorPanel(tk.Toplevel):
             command=app._run_stagger_detection,
         ).pack(side="left", padx=4)
 
-        # Fold centre mode selector
+        # Fold center mode selector
         cmode_row = tk.Frame(self._unfold_frame, bg=DLG_BG)
         cmode_row.pack(fill="x", **pad)
-        self._lbl(cmode_row, "Fold centre mode:").pack(side="left")
+        self._lbl(cmode_row, "Fold center mode:").pack(side="left")
         for lbl, val in [("Manual", "manual"), ("Automatic", "auto")]:
             tk.Radiobutton(
                 cmode_row, text=lbl,
@@ -2816,7 +3651,7 @@ class EditorPanel(tk.Toplevel):
 
         # Manual sub-row (visible when mode == "manual")
         self._unfold_manual_row = tk.Frame(self._unfold_frame, bg=DLG_BG)
-        self._lbl(self._unfold_manual_row, "Fold centre (m/s):").pack(side="left")
+        self._lbl(self._unfold_manual_row, "Fold center (m/s):").pack(side="left")
         tk.Entry(self._unfold_manual_row, textvariable=app._brush_center, width=7,
                  bg=DLG_ENTRY, fg="#000", relief="sunken").pack(side="left", padx=4)
         self._lbl(self._unfold_manual_row, "(target velocity)").pack(side="left")
@@ -2838,7 +3673,7 @@ class EditorPanel(tk.Toplevel):
         neg_row = tk.Frame(self._unfold_auto_frame, bg=DLG_BG)
         neg_row.pack(fill="x", pady=1)
         tk.Checkbutton(
-            neg_row, text="Negative fold centre",
+            neg_row, text="Negative fold center",
             variable=app._unfold_negative_center,
             bg=DLG_BG, fg=DLG_FG, selectcolor=DLG_ABG,
             activebackground=DLG_ABG, activeforeground=DLG_FG,
@@ -2909,7 +3744,7 @@ class EditorPanel(tk.Toplevel):
         gf_nan_row = tk.Frame(self._gapfill_frame, bg=DLG_BG)
         gf_nan_row.pack(fill="x", padx=8, pady=(4, 2))
         tk.Checkbutton(
-            gf_nan_row, text="Fill NaN / empty gates with neighbourhood estimate",
+            gf_nan_row, text="Fill NaN / empty gates with neighborhood estimate",
             variable=app._gapfill_fill_nan,
             bg=DLG_BG, fg=DLG_FG, selectcolor=DLG_ABG,
             activebackground=DLG_ABG, activeforeground=DLG_FG,
@@ -3031,15 +3866,15 @@ class EditorPanel(tk.Toplevel):
         self._stagger_info_var.set(info)
 
     def _refresh_unfold_center_display(self, *_):
-        """Show/hide manual vs automatic fold-centre sub-widgets and keep
-        the computed fold-centre label up-to-date.
+        """Show/hide manual vs automatic fold-center sub-widgets and keep
+        the computed fold-center label up-to-date.
 
         Multiplier → N×Nyquist mapping (per user spec):
           x1.0  →  1 × Nyquist   (2*1.0  - 1 = 1)
           x1.5  →  2 × Nyquist   (2*1.5  - 1 = 2)
           x2.0  →  3 × Nyquist   (2*2.0  - 1 = 3)
-        Formula: fold_centre = (2 * multiplier - 1) * nyquist
-        Sign is flipped when "Negative fold centre" is checked.
+        Formula: fold_center = (2 * multiplier - 1) * nyquist
+        Sign is flipped when "Negative fold center" is checked.
         """
         app  = self.app
         cmode = app._unfold_center_mode.get()
@@ -3060,12 +3895,11 @@ class EditorPanel(tk.Toplevel):
                 n_nyq = 2.0 * mult - 1.0
                 ctr   = n_nyq * nyq * (-1 if negative else 1)
                 app._unfold_auto_center_label.set(
-                    f"Fold centre: {ctr:+.3f} m/s  ({n_nyq:.3g}\u00d7 Nyquist)")
+                    f"Fold center: {ctr:+.3f} m/s  ({n_nyq:.3g}\u00d7 Nyquist)")
             else:
                 app._unfold_auto_center_label.set(
-                    "Fold centre: \u2014 m/s  (Nyquist not set)")
+                    "Fold center: \u2014 m/s  (Nyquist not set)")
 
-    # ── GateFilter Brush — condition rows + target checklist ──────────────
 
     def _gf_add_condition(self):
         """+ Add condition: append a fresh row (data lives on the app,
@@ -3225,8 +4059,8 @@ class EditorPanel(tk.Toplevel):
         if mode == "unfold_brush":
             self._tip_var.set(
                 "Unfold Brush active.\n" + howto + "\n"
-                "Folds gates toward the centre velocity (set Nyquist & "
-                "fold centre above).\n"
+                "Folds gates toward the center velocity (set Nyquist & "
+                "fold center above).\n"
                 "Press Escape or switch to Zoom to exit.")
         elif mode == "deglitch_brush":
             self._tip_var.set(
@@ -3238,7 +4072,7 @@ class EditorPanel(tk.Toplevel):
             self._tip_var.set(
                 "Gap Fill Brush active.\n" + howto + "\n"
                 "Detects folded gates (same as Deglitch) then replaces them\n"
-                "with the local neighbourhood median — a smooth velocity\n"
+                "with the local neighborhood median — a smooth velocity\n"
                 "estimate rather than a hard integer-step correction.\n"
                 "Optionally fills NaN/empty gates too (see settings above).\n"
                 "Uses Tolerance from Deglitch settings.")
@@ -3283,9 +4117,7 @@ class EditorPanel(tk.Toplevel):
         self.destroy()
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # CfRadialExportDialog  (ported from gurt_guiv3)
-# ══════════════════════════════════════════════════════════════════════════════
 
 class CfRadialExportDialog(tk.Toplevel):
     """
@@ -3355,6 +4187,28 @@ class CfRadialExportDialog(tk.Toplevel):
                            indicatoron=True, font=("TkDefaultFont", 9)
                            ).pack(anchor="w", padx=8, pady=2)
 
+        # DORADE: choose which sweeps are written (one sweepfile each). Nothing selected = all of them.
+        self._sweep_list = None
+        if file_ext == "swp.*" and app.volume is not None:
+            sf = tk.LabelFrame(body, text=" Sweeps to write (blank = all; Ctrl/Shift-click for several) ",
+                               bg=DLG_BG, fg=DLG_FG, font=("TkDefaultFont", 9, "bold"), relief="groove", bd=1)
+            sf.grid(row=5, column=0, sticky="ew", padx=10, pady=(4, 0))
+            lb = tk.Listbox(sf, selectmode="extended", height=min(8, max(3, len(app.volume.sweeps))),
+                            exportselection=False, bg=DLG_ENTRY, fg="#000", font=("TkFixedFont", 9))
+            sb = tk.Scrollbar(sf, command=lb.yview); lb.configure(yscrollcommand=sb.set)
+            for k, sw_ in enumerate(app.volume.sweeps):
+                try:
+                    ang = f"{float(sw_.fixed_angle):6.2f}\u00b0"
+                except Exception:
+                    ang = ""
+                lb.insert("end", f"{k + 1:>3}   {ang}   {len(sw_.azimuth)} rays")
+            lb.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=4); sb.pack(side="left", fill="y", pady=4)
+            bf = tk.Frame(sf, bg=DLG_BG); bf.pack(side="left", padx=6)
+            for txt, cmd in (("Select all", lambda: lb.selection_set(0, "end")), ("Clear", lambda: lb.selection_clear(0, "end")),
+                             ("Current", lambda: (lb.selection_clear(0, "end"), lb.selection_set(app.sweep_index.get())))):
+                tk.Button(bf, text=txt, command=cmd, bg=DLG_BG, fg=DLG_FG, relief="raised", width=9,
+                          activebackground=DLG_ABG, activeforeground=DLG_FG).pack(pady=1)
+            self._sweep_list = lb
         self._info_var = tk.StringVar(value="")
         tk.Label(body, textvariable=self._info_var,
                  bg=DLG_BG, fg=DLG_HINT,
@@ -3393,7 +4247,8 @@ class CfRadialExportDialog(tk.Toplevel):
             self._info_var.set(f"One {self._file_ext} file will be written to:\n{out_dir}" if self._file_ext != "swp.*" else f"One sweepfile will be written to:\n{out_dir}")
         elif scope == "volume":
             self._info_var.set(
-                f"One .nc file (all sweeps) will be written to:\n{out_dir}")
+                f"One .nc file (all sweeps) will be written to:\n{out_dir}" if self._file_ext != "swp.*" else
+                f"One sweepfile per selected sweep will be written to:\n{out_dir}")
         else:
             n = len(self.app.file_list)
             self._info_var.set(
@@ -3408,8 +4263,343 @@ class CfRadialExportDialog(tk.Toplevel):
             return
         self.app._cfrad_export_dir = out_dir
         scope = self._scope_var.get()
+        if self._sweep_list is not None:                       # DORADE sweep choice, read by the export function
+            picked = [int(i) for i in self._sweep_list.curselection()]
+            self.app._dorade_sweeps = picked or None
+            if scope == "sweep":
+                self.app._dorade_sweeps = None                 # "current sweep only" ignores the list
+        else:
+            self.app._dorade_sweeps = None
         self.destroy()
         self._on_export(out_dir, scope)
+
+
+_APPEARANCE_PATH = os.path.join(os.path.expanduser("~"), ".gurt_appearance.json")
+DEFAULT_APPEARANCE = {"bg": "#000000", "ring": "#FFFFFF", "az": "#FFFFFF", "tick": "#FFFFFF",
+                      "ring_width": 1.0, "az_width": 1.0, "ring_style": "solid", "az_style": "solid",
+                      "solid": True, "steps": 40, "over_on": True, "over": "#DC3AFF"}
+LIGHT_APPEARANCE = {"bg": "#FFFFFF", "ring": "#000000", "az": "#000000", "tick": "#000000"}
+_COLOR_KEYS = ("bg", "ring", "az", "tick", "over")
+_STYLES = ("solid", "dashed", "dotted")
+
+
+def _valid_hex(s):
+    import re
+    return isinstance(s, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", s) is not None
+
+
+def _hex_rgba(h, alpha=1.0):
+    """'#RRGGBB' -> (r, g, b, alpha) floats for vispy."""
+    return (int(h[1:3], 16) / 255.0, int(h[3:5], 16) / 255.0, int(h[5:7], 16) / 255.0, float(alpha))
+
+
+def _gurt_version():
+    try:
+        from gurt_version import __version__
+        return __version__
+    except Exception:
+        return ""
+
+
+def load_appearance():
+    """Saved colors, line widths and styles merged over the defaults; bad or missing entries use the defaults."""
+    import json
+    ap = dict(DEFAULT_APPEARANCE)
+    try:
+        with open(_APPEARANCE_PATH, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        for k in _COLOR_KEYS:
+            if _valid_hex(saved.get(k)):
+                ap[k] = saved[k].upper()
+        for k in ("ring_width", "az_width"):
+            v = saved.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.5 <= v <= 8:
+                ap[k] = float(v)
+        for k in ("ring_style", "az_style"):
+            if saved.get(k) in _STYLES and saved.get("style_v") == 2:   # older files hold the old dashed look
+                ap[k] = saved[k]
+        for k in ("solid", "over_on"):
+            # "solid" became the default (cmap_v 2); a file saved before that holds the old default, not a choice
+            if k == "solid" and saved.get("cmap_v") != 2:
+                continue
+            if isinstance(saved.get(k), bool):
+                ap[k] = saved[k]
+        if isinstance(saved.get("steps"), int) and not isinstance(saved.get("steps"), bool) and 2 <= saved["steps"] <= 256:
+            ap["steps"] = saved["steps"]
+    except Exception:
+        pass
+    return ap
+
+
+def save_appearance(ap):
+    import json
+    try:
+        with open(_APPEARANCE_PATH, "w", encoding="utf-8") as fh:
+            json.dump({**{k: ap.get(k, v) for k, v in DEFAULT_APPEARANCE.items()}, "cmap_v": 2, "style_v": 2}, fh, indent=1)
+    except Exception:
+        pass
+
+
+_EXPORT_CFG_PATH = os.path.join(os.path.expanduser("~"), ".gurt_export_settings.json")
+_EXPORT_DEFAULTS = {"ar2v": False, "cfradial": True, "dorade": False, "dir": "", "scope": "volume"}
+
+
+def load_export_cfg():
+    """Saved export settings merged over the defaults; any problem with the file just gives the defaults."""
+    import json
+    cfg = dict(_EXPORT_DEFAULTS)
+    try:
+        with open(_EXPORT_CFG_PATH, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        for k, dv in _EXPORT_DEFAULTS.items():
+            if k in saved and isinstance(saved[k], type(dv)):
+                cfg[k] = saved[k]
+        if cfg["scope"] not in ("sweep", "volume", "all"):
+            cfg["scope"] = _EXPORT_DEFAULTS["scope"]
+    except Exception:
+        pass
+    return cfg
+
+
+def save_export_cfg(cfg):
+    import json
+    try:
+        with open(_EXPORT_CFG_PATH, "w", encoding="utf-8") as fh:
+            json.dump({k: cfg.get(k, dv) for k, dv in _EXPORT_DEFAULTS.items()}, fh, indent=1)
+    except Exception:
+        pass
+
+
+class ColorSettingsDialog(tk.Toplevel):
+    """Display colors and the weight / style of the range ring and azimuth lines. Changes show live in every panel."""
+
+    ROWS = (("bg", "Background"), ("ring", "Range rings (and their labels)"),
+            ("az", "Azimuth lines"), ("tick", "Tick marks and labels"),
+            ("over", "Beyond-the-range mask"))
+
+    def __init__(self, app: "GURTVispy"):
+        super().__init__(app)
+        self.app = app
+        self.title("Display colors & lines")
+        self.configure(bg=DLG_BG)
+        self.resizable(False, False)
+        self.transient(app)
+        hdr = tk.Frame(self, bg="#0d0d3a")
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Display colors & lines", bg="#0d0d3a", fg="white",
+                 font=("TkDefaultFont", 11, "bold"), pady=7).pack()
+        body = tk.Frame(self, bg=DLG_BG)
+        body.pack(padx=14, pady=10)
+        self._sw = {}
+        for r, (key, label) in enumerate(self.ROWS):
+            tk.Label(body, text=label, bg=DLG_BG, fg=DLG_FG, anchor="w", width=28,
+                     font=("TkDefaultFont", 9)).grid(row=r, column=0, sticky="w", pady=3)
+            b = tk.Button(body, width=10, relief="raised", command=lambda k=key: self._pick(k))
+            b.grid(row=r, column=1, padx=(8, 0), pady=3)
+            self._sw[key] = b
+
+        lf = tk.LabelFrame(body, text=" Lines ", bg=DLG_BG, fg=DLG_FG, font=("TkDefaultFont", 9, "bold"),
+                           relief="groove", bd=1)
+        lf.grid(row=len(self.ROWS), column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        for c, t in enumerate(("", "Weight", "Style")):
+            tk.Label(lf, text=t, bg=DLG_BG, fg=DLG_HINT, font=("TkDefaultFont", 8)).grid(row=0, column=c)
+        self._wv, self._sv = {}, {}
+        for r, (pre, label) in enumerate((("ring", "Range rings"), ("az", "Azimuth lines")), 1):
+            tk.Label(lf, text=label, bg=DLG_BG, fg=DLG_FG, anchor="w", font=("TkDefaultFont", 9),
+                     width=14).grid(row=r, column=0, sticky="w", padx=6, pady=4)
+            wv = tk.StringVar(value=f"{self.app.appearance[pre + '_width']:g}")
+            sp = tk.Spinbox(lf, from_=0.5, to=8, increment=0.5, width=5, textvariable=wv, bg=DLG_ENTRY,
+                            command=lambda p=pre: self._line_changed(p))
+            sp.grid(row=r, column=1, padx=6)
+            sp.bind("<Return>", lambda e, p=pre: self._line_changed(p))
+            sp.bind("<FocusOut>", lambda e, p=pre: self._line_changed(p))
+            sv = tk.StringVar(value=self.app.appearance[pre + "_style"])
+            cb = ttk.Combobox(lf, textvariable=sv, values=_STYLES, state="readonly", width=8)
+            cb.grid(row=r, column=2, padx=6)
+            cb.bind("<<ComboboxSelected>>", lambda e, p=pre: self._line_changed(p))
+            self._wv[pre], self._sv[pre] = wv, sv
+
+        cf = tk.LabelFrame(body, text=" Color scale ", bg=DLG_BG, fg=DLG_FG, font=("TkDefaultFont", 9, "bold"),
+                           relief="groove", bd=1)
+        cf.grid(row=len(self.ROWS) + 4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self._solid = tk.BooleanVar(value=bool(self.app.appearance["solid"]))
+        self._over_on = tk.BooleanVar(value=bool(self.app.appearance["over_on"]))
+        self._steps = tk.StringVar(value=str(self.app.appearance["steps"]))
+        tk.Checkbutton(cf, text="Solid colors (flat steps instead of a gradient)", variable=self._solid, bg=DLG_BG,
+                       fg=DLG_FG, selectcolor=DLG_ENTRY, activebackground=DLG_BG, activeforeground=DLG_FG,
+                       command=self._scale_changed).grid(row=0, column=0, sticky="w", padx=6, pady=2)
+        sf = tk.Frame(cf, bg=DLG_BG)
+        sf.grid(row=0, column=1, padx=6)
+        tk.Label(sf, text="steps", bg=DLG_BG, fg=DLG_FG, font=("TkDefaultFont", 9)).pack(side="left")
+        sp = tk.Spinbox(sf, from_=2, to=256, width=4, textvariable=self._steps, bg=DLG_ENTRY,
+                        command=self._scale_changed)
+        sp.pack(side="left", padx=4)
+        sp.bind("<Return>", lambda e: self._scale_changed())
+        sp.bind("<FocusOut>", lambda e: self._scale_changed())
+        tk.Checkbutton(cf, text="Paint data beyond the range limit with the mask color (below the minimum too, "
+                                "on symmetric velocity ranges)", variable=self._over_on, bg=DLG_BG, fg=DLG_FG,
+                       selectcolor=DLG_ENTRY, activebackground=DLG_BG, activeforeground=DLG_FG, wraplength=330,
+                       justify="left", command=self._scale_changed).grid(row=1, column=0, columnspan=2, sticky="w",
+                                                                         padx=6, pady=2)
+        tk.Label(body, text="Click a swatch to choose a color. Rings and azimuth lines are drawn faintly "
+                            "on purpose, so the swatch is the full-strength color. Heavy weights depend on "
+                            "your graphics driver; some only draw 1 px lines.",
+                 bg=DLG_BG, fg=DLG_HINT, font=("TkDefaultFont", 8), wraplength=340, justify="left"
+                 ).grid(row=len(self.ROWS) + 1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        pr = tk.Frame(body, bg=DLG_BG)
+        pr.grid(row=len(self.ROWS) + 5, column=0, columnspan=2, pady=(10, 0))
+        for txt, ap in (("Dark (default)", DEFAULT_APPEARANCE), ("Light (for print)", LIGHT_APPEARANCE)):
+            tk.Button(pr, text=txt, bg=DLG_BG, fg=DLG_FG, activebackground=DLG_ABG, activeforeground=DLG_FG,
+                      command=lambda a=ap: self._set_all(a), padx=8).pack(side="left", padx=4)
+        tk.Button(body, text="Close", command=self.destroy, bg=DLG_BG, fg=DLG_FG, activebackground=DLG_ABG,
+                  activeforeground=DLG_FG, padx=16, pady=3).grid(row=len(self.ROWS) + 6, column=0,
+                                                                  columnspan=2, pady=(12, 0))
+        self._refresh()
+        self.update_idletasks()
+        px, py = app.winfo_rootx(), app.winfo_rooty()
+        self.geometry(f"+{px + 60}+{py + 60}")
+
+    def _refresh(self):
+        for key, b in self._sw.items():
+            col = self.app.appearance[key]
+            lum = (int(col[1:3], 16) * 299 + int(col[3:5], 16) * 587 + int(col[5:7], 16) * 114) / 1000
+            b.configure(text=col, bg=col, activebackground=col, fg="#000000" if lum > 140 else "#FFFFFF")
+
+    def _pick(self, key):
+        rgb, hexv = colorchooser.askcolor(color=self.app.appearance[key], parent=self,
+                                          title=dict(self.ROWS)[key])
+        if hexv and _valid_hex(hexv):
+            self.app.appearance[key] = hexv.upper()
+            self._changed()
+
+    def _line_changed(self, pre):
+        try:
+            w = float(self._wv[pre].get())
+        except ValueError:
+            w = self.app.appearance[pre + "_width"]
+        w = min(8.0, max(0.5, w))
+        self._wv[pre].set(f"{w:g}")
+        self.app.appearance[pre + "_width"] = w
+        self.app.appearance[pre + "_style"] = self._sv[pre].get()
+        self._changed()
+
+    def _scale_changed(self):
+        try:
+            n = int(float(self._steps.get()))
+        except ValueError:
+            n = self.app.appearance["steps"]
+        n = min(256, max(2, n))
+        self._steps.set(str(n))
+        self.app.appearance.update(solid=bool(self._solid.get()), over_on=bool(self._over_on.get()), steps=n)
+        self._changed()
+
+    def _set_all(self, ap):
+        self.app.appearance.update(ap)
+        self._changed()
+
+    def _changed(self):
+        save_appearance(self.app.appearance)
+        self._refresh()
+        self.app.apply_appearance()
+
+
+class ExportSettingsDialog(tk.Toplevel):
+    """Which formats Ctrl+E writes, where, and how much (sweep / volume / all loaded files)."""
+
+    def __init__(self, app: "GURTVispy", then_export: bool = False):
+        super().__init__(app)
+        self.app = app
+        cfg = app._export_cfg
+        self.title("Export settings")
+        self.configure(bg=DLG_BG)
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+
+        hdr = tk.Frame(self, bg="#0d0d3a")
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Export settings", bg="#0d0d3a", fg="white",
+                 font=("TkDefaultFont", 11, "bold"), pady=7).pack()
+        body = tk.Frame(self, bg=DLG_BG)
+        body.pack(fill="both", expand=True, padx=12, pady=8)
+        body.columnconfigure(0, weight=1)
+
+        def btn(parent, text, cmd, **kw):
+            return tk.Button(parent, text=text, command=cmd, bg=DLG_BG, fg=DLG_FG, relief="raised",
+                             activebackground=DLG_ABG, activeforeground=DLG_FG, **kw)
+
+        def check(parent, text, var):
+            return tk.Checkbutton(parent, text=text, variable=var, bg=DLG_BG, fg=DLG_FG, selectcolor=DLG_ABG,
+                                  activebackground=DLG_ABG, activeforeground=DLG_FG, anchor="w",
+                                  font=("TkDefaultFont", 9))
+
+        fmt = tk.LabelFrame(body, text=" Formats to write ", bg=DLG_BG, fg=DLG_FG,
+                            font=("TkDefaultFont", 9, "bold"), relief="groove", bd=1)
+        fmt.grid(row=0, column=0, sticky="ew", padx=10, pady=(0, 6))
+        self._v_ar2v = tk.BooleanVar(value=cfg["ar2v"])
+        self._v_cf = tk.BooleanVar(value=cfg["cfradial"])
+        self._v_dor = tk.BooleanVar(value=cfg["dorade"])
+        check(fmt, "NEXRAD Level II  (.ar2v)", self._v_ar2v).pack(anchor="w", padx=8, pady=2)
+        check(fmt, "CfRadial  (.nc)", self._v_cf).pack(anchor="w", padx=8, pady=2)
+        check(fmt, "DORADE sweepfiles  (swp.*)", self._v_dor).pack(anchor="w", padx=8, pady=2)
+        check(fmt, "DORADE: DREADER-compatible range block", app._dorade_dreader).pack(anchor="w", padx=28, pady=(0, 4))
+
+        tk.Label(body, text="Output directory:", bg=DLG_BG, fg=DLG_FG, anchor="w",
+                 font=("TkDefaultFont", 9, "bold")).grid(row=1, column=0, sticky="w", padx=10, pady=(4, 0))
+        df = tk.Frame(body, bg=DLG_BG)
+        df.grid(row=2, column=0, sticky="ew", padx=10, pady=2)
+        self._v_dir = tk.StringVar(value=cfg["dir"] or getattr(app, "_cfrad_export_dir", ""))
+        tk.Entry(df, textvariable=self._v_dir, width=46, bg=DLG_ENTRY, relief="sunken").pack(
+            side="left", fill="x", expand=True)
+        btn(df, "Browse…", self._browse, padx=6).pack(side="left", padx=(6, 0))
+
+        sc = tk.LabelFrame(body, text=" Export scope ", bg=DLG_BG, fg=DLG_FG,
+                           font=("TkDefaultFont", 9, "bold"), relief="groove", bd=1)
+        sc.grid(row=3, column=0, sticky="ew", padx=10, pady=(8, 4))
+        self._v_scope = tk.StringVar(value=cfg["scope"])
+        n = len(app.file_list)
+        for val, lbl in (("sweep", "Current sweep only"),
+                         ("volume", "Current volume (all sweeps in the loaded file)"),
+                         ("all", f"All loaded files  ({n} file{'s' if n != 1 else ''})")):
+            tk.Radiobutton(sc, text=lbl, variable=self._v_scope, value=val, bg=DLG_BG, fg=DLG_FG,
+                           selectcolor=DLG_ABG, activebackground=DLG_ABG, activeforeground=DLG_FG,
+                           font=("TkDefaultFont", 9)).pack(anchor="w", padx=8, pady=2)
+
+        tk.Label(body, text="Ctrl+E exports with these settings from anywhere in the main window.\n"
+                            "Existing files with the same name are overwritten.",
+                 bg=DLG_BG, fg=DLG_HINT, font=("TkDefaultFont", 8), justify="left"
+                 ).grid(row=4, column=0, sticky="w", padx=10, pady=(4, 0))
+
+        row = tk.Frame(body, bg=DLG_BG)
+        row.grid(row=5, column=0, pady=(12, 4))
+        btn(row, "Save", lambda: self._ok(False), font=("TkDefaultFont", 9, "bold"), padx=18, pady=4).pack(
+            side="left", padx=6)
+        btn(row, "Save && export now", lambda: self._ok(True), padx=12, pady=4).pack(side="left", padx=6)
+        btn(row, "Cancel", self.destroy, padx=14, pady=4).pack(side="left", padx=6)
+
+        self.update_idletasks()
+        pw, ph, px, py = app.winfo_width(), app.winfo_height(), app.winfo_rootx(), app.winfo_rooty()
+        self.geometry(f"+{px + (pw - self.winfo_reqwidth()) // 2}+{py + (ph - self.winfo_reqheight()) // 2}")
+
+    def _browse(self):
+        d = filedialog.askdirectory(title="Export output directory", parent=self)
+        if d:
+            self._v_dir.set(d)
+
+    def _ok(self, export_now):
+        out_dir = self._v_dir.get().strip()
+        if export_now and not out_dir:
+            messagebox.showwarning("Export settings", "Please set an output directory.", parent=self)
+            return
+        cfg = {"ar2v": bool(self._v_ar2v.get()), "cfradial": bool(self._v_cf.get()),
+               "dorade": bool(self._v_dor.get()), "dir": out_dir, "scope": self._v_scope.get()}
+        self.app._export_cfg = cfg
+        if out_dir:
+            self.app._cfrad_export_dir = out_dir
+        save_export_cfg(cfg)
+        self.destroy()
+        if export_now:
+            self.app.export_now()
 
 
 class BatchBoundaryEditDialog(tk.Toplevel):
@@ -3429,7 +4619,7 @@ class BatchBoundaryEditDialog(tk.Toplevel):
     def __init__(self, app: "GURTVispy"):
         super().__init__(app)
         self.app = app
-        self.title("Batch Boundary Edit — Folder")
+        self.title("GURT-edit — Batch Boundary Edit — Folder")
         self.configure(bg=DLG_BG)
         self.resizable(False, False)
         self.grab_set()
@@ -3610,9 +4800,7 @@ class BatchBoundaryEditDialog(tk.Toplevel):
                                          new_field=new_field)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # PanelState — one PPI panel + its own field/vmin/vmax/cmap selection
-# ══════════════════════════════════════════════════════════════════════════════
 
 class PanelState:
     """
@@ -3651,7 +4839,6 @@ class PanelState:
         self._cb_image = None
         self._cb_key   = None
 
-        # ── PPI canvas ───────────────────────────────────────────────────────
         self.canvas_frame = tk.Frame(self.frame, bg=PLOT_BG)
         self.canvas_frame.pack(fill="both", expand=True)
 
@@ -3661,7 +4848,6 @@ class PanelState:
         self._brush_undo_pushed    = False
         self._boundary_undo_pushed = False
 
-        # ── Header — floats on top of the canvas ────────────────────────────
         # Placed (not packed) directly over the canvas so the label's own
         # background box only ever wraps its text, instead of stretching
         # a full-width bar across the top of the panel and eating into the
@@ -3700,13 +4886,12 @@ class PanelState:
         self._cb_resize_id = self.frame.after(
             60, lambda: self.app._update_panel_colorbar(self, *self._cb_args))
 
-    # ── Field info (mirrors GURTVispy._current_field_info but per-panel) ──────
 
     def current_field_info(self):
         fname = self.field_combo.get()
         if not fname:
             return None
-        dfl       = FIELD_DEFAULTS.get(fname, (fname, -50, 50, "gurt_ref"))
+        dfl       = FIELD_DEFAULTS.get(fname, (fname, -50, 50, "Carbone42"))
         label     = dfl[0]
         cmap_name = self.cmap_override or dfl[3]
         try:
@@ -3722,7 +4907,7 @@ class PanelState:
     def set_field(self, fname: str):
         """Select *fname* in this panel and reset vmin/vmax/cmap to its defaults."""
         self.field_combo.set(fname)
-        dfl = FIELD_DEFAULTS.get(fname, (fname, -50, 50, "gurt_ref"))
+        dfl = FIELD_DEFAULTS.get(fname, (fname, -50, 50, "Carbone42"))
         self.vmin_var.set(str(dfl[1]))
         self.vmax_var.set(str(dfl[2]))
         self.cmap_override = None
@@ -3735,9 +4920,7 @@ class PanelState:
         self.frame.destroy()
 
 
-# ══════════════════════════════════════════════════════════════════════════════
 # GURTVispy — main application window
-# ══════════════════════════════════════════════════════════════════════════════
 
 class GURTVispy(tk.Tk):
     """
@@ -3752,7 +4935,7 @@ class GURTVispy(tk.Tk):
 
     def __init__(self, folder=None, file=None, volume_cls=None, load_fn=None):
         super().__init__()
-        self.title("GURT Vispy — Radar Viewer")
+        self.title("GURT-view")
         self.configure(bg=BG)
         self.geometry("1280x860")
         self.minsize(800, 600)
@@ -3760,11 +4943,15 @@ class GURTVispy(tk.Tk):
         # Injected from main.py (or left None for standalone use)
         self._load_fn = load_fn
 
-        # ── Core state ────────────────────────────────────────────────────────
         self.volume      = None
         self.file_list   = []
         self.file_index  = 0
         self.sweep_index = SafeIntVar(value=0)
+        self._sel_bin = None             # {"sweep", "ray", "gate"} of the double-clicked bin
+        try:
+            self.sweep_index.trace_add("write", lambda *a: self._update_bin_boxes())
+        except Exception:
+            pass
         # Re-detect Nyquist/stagger metadata for whichever sweep is now
         # active. This fires on every change to sweep_index, regardless of
         # source (Up/Down keys, spinbox arrows, typed value + Tab, or the
@@ -3779,18 +4966,25 @@ class GURTVispy(tk.Tk):
         self.show_azimuths = tk.BooleanVar(value=True)
         self.show_ticks    = tk.BooleanVar(value=True)
         self.tick_interval = SafeDoubleVar(value=0.0)   # km; 0 = automatic (follows zoom)
+        self.az_from_ring   = tk.BooleanVar(value=True)   # SOLO3: azimuth lines start at the first range ring
+        self.az_label_km    = SafeDoubleVar(value=0.0)    # radius of the azimuth labels; 0 = none
+        self.ring_label_mode = tk.StringVar(value="auto") # auto (toward the far view corner) / fixed / off
+        self.ring_label_deg = SafeDoubleVar(value=0.0)    # bearing of the ring labels when mode is "fixed"
 
         self._cmap_override = None
         self._refresh_id    = None
         self._load_id       = None
         self._cfrad_export_dir = ""
+        self._export_cfg = load_export_cfg()
+        self.appearance = load_appearance()
+        set_cmap_style(self.appearance)
+        load_field_extras()
         self._render_cache = {}
         self._render_cache_order = []
         self._render_cache_limit = 24
         self._geometry_cache = {}
         self._prewarm_id = None
 
-        # ── Multi-panel layout state ──────────────────────────────────────────
         # `self.panels` holds one PanelState per visible PPI panel. All panels
         # share the same volume / sweep / camera (zoom+pan) / range-ring
         # settings; only the displayed field (and that field's vmin/vmax/cmap
@@ -3802,10 +4996,14 @@ class GURTVispy(tk.Tk):
         self._detect = (DetectTool(self) if DetectTool is not None
                         else _PlaceholderTool(self, "Vortex tracking"))   # DREADER detection / tracking
         self._xsect = XsectTool(self)     # DREADER radial / angular cross-sections
+        self._rhi = RhiTool(self, dict(cmap=_field_cmap, colorize=_colorize, defaults=FIELD_DEFAULTS))   # interactive RHI
+        self._taste = TasteTest(self)     # Taste Test widget: Ctrl+click probe
+        self._cookbook = Cookbook(self)   # Cookbook window: the session's steps, replayable
+        self._vectors = VectorTool(self)  # OBAN wind arrows / barbs on the PPI
+        self._vad = VadTool(self) if VadTool is not None else None
         self._axisym = (AxisymTool(self) if AxisymTool is not None
                         else _PlaceholderTool(self, "Axisymmetric analysis"))   # TURT/DREADER patch overlay
 
-        # ── Editor / brush state (used by EditorPanel) ────────────────────────
         self._editor_mode      = tk.StringVar(value="zoom")
         self._boundary_mode     = tk.BooleanVar(value=False)
         # When True, Apply Edit (boundary tool) runs on every sweep of the
@@ -3852,10 +5050,9 @@ class GURTVispy(tk.Tk):
         self._unfold_center_mode     = tk.StringVar(value="manual")
         self._unfold_fold_multiplier = SafeDoubleVar(value=1.0)
         self._unfold_negative_center = tk.BooleanVar(value=False)
-        self._unfold_auto_center_label = tk.StringVar(value="Fold centre: \u2014 m/s")
+        self._unfold_auto_center_label = tk.StringVar(value="Fold center: \u2014 m/s")
         self._editor_panel_win = None
 
-        # ── Stagger / Nyquist state ───────────────────────────────────────────
         self._stagger_short_nyq     = SafeDoubleVar(value=0.0)
         self._stagger_long_nyq      = SafeDoubleVar(value=0.0)
         self._stagger_fixed_nyq     = SafeDoubleVar(value=0.0)
@@ -3864,10 +5061,8 @@ class GURTVispy(tk.Tk):
         self._deglitch_manual_nyq   = SafeDoubleVar(value=0.0)
         self._deglitch_tolerance    = SafeDoubleVar(value=3.0)
 
-        # ── Gap Fill brush state ──────────────────────────────────────────────
         self._gapfill_fill_nan      = tk.BooleanVar(value=False)
 
-        # ── GateFilter Brush state ────────────────────────────────────────────
         # _gatefilter_conditions: list of dicts of Tk StringVars (field,
         # condition, value, value2) — one per condition row in the Editor
         # Panel. Lives on the app (not the EditorPanel widget) so it
@@ -3877,7 +5072,6 @@ class GURTVispy(tk.Tk):
         self._gatefilter_conditions  = []
         self._gatefilter_combine     = tk.StringVar(value="or")
 
-        # ── Undo / redo stacks ───────────────────────────────────────────────
         self._undo_stack     = []
         self._redo_stack     = []
         self._undo_stack_max = 50
@@ -3901,7 +5095,6 @@ class GURTVispy(tk.Tk):
             self.file_index = 0
             self.after(200, self.load_current_file)
 
-    # ── Menu helpers ──────────────────────────────────────────────────────────
 
     def _mk_menu(self, parent):
         return tk.Menu(parent, tearoff=0,
@@ -3919,10 +5112,13 @@ class GURTVispy(tk.Tk):
                        accelerator="Ctrl+O")
         fm.add_command(label="Open Folder…", command=self.open_folder,
                        accelerator="Ctrl+D")
+        fm.add_command(label="Save file list of the open folder…", command=self._save_file_list)
         fm.add_command(label="Open I/Q File (Beta)…", command=self.open_iq_beta_file)
         fm.add_separator()
         fm.add_command(label="Save Image…",  command=self.save_image,
                        accelerator="Ctrl+S")
+        fm.add_separator()
+        fm.add_command(label="Command prompt…", command=self.open_console)
         fm.add_separator()
         fm.add_command(label="Quit",         command=self.quit)
         mb.add_cascade(label="File", menu=fm)
@@ -3936,24 +5132,48 @@ class GURTVispy(tk.Tk):
                            command=self._refresh_ticks)
         vm.add_command(label="Set tick interval… (0 = auto)", command=self._ask_tick_interval)
         vm.add_separator()
+        vm.add_checkbutton(label="Azimuth lines start at first ring", variable=self.az_from_ring,
+                           command=self._refresh_rings)
+        vm.add_command(label="Set azimuth label radius… (0 = none)", command=self._ask_az_label_km)
+        _rl = tk.Menu(vm, tearoff=0)
+        for _lab, _val in (("Automatic (toward the far corner of the view)", "auto"), ("At a fixed azimuth", "fixed"),
+                           ("None", "off")):
+            _rl.add_radiobutton(label=_lab, variable=self.ring_label_mode, value=_val, command=self._refresh_rings)
+        _rl.add_separator()
+        _rl.add_command(label="Set fixed azimuth…", command=self._ask_ring_label_deg)
+        vm.add_cascade(label="Range ring labels", menu=_rl)
+        vm.add_separator()
+        vm.add_separator()
         vm.add_command(label="Set max range…",     command=self._ask_max_range)
         vm.add_command(label="Set ring interval…", command=self._ask_ring_interval)
+        vm.add_command(label="Set azimuth interval… (degrees)", command=self._ask_az_interval)
+        vm.add_command(label="Display colors & lines…", command=self.open_color_settings)
         vm.add_command(label="Reset zoom",         command=self._reset_zoom)
+        self._preset_menu = self._mk_menu(vm)
+        vm.add_cascade(label="View presets", menu=self._preset_menu)
+        self._rebuild_preset_menu()
         mb.add_cascade(label="View", menu=vm)
 
         em = self._mk_menu(mb)
         em.add_command(label="Open Editor Panel…", command=self._open_editor_panel)
         em.add_command(label="Duplicate Field…",   command=self._duplicate_field_dialog)
+        em.add_command(label="Objective analysis (Barnes / Cressman)…", command=self._oban_dialog)
+        em.add_command(label="Plot objective analysis output…", command=self._oban_plot_window)
         em.add_separator()
-        em.add_command(label="Rotate Sweep…",            command=self._rotate_sweep_dialog)
+        em.add_command(label="Azimuth correction (clock)…",            command=self._rotate_sweep_dialog)
         em.add_command(label="Offset and Scale Product…", command=self._offset_scale_dialog)
         em.add_command(label="Offset Elevations…",        command=self._offset_elevations_dialog)
+        em.add_command(label="Edit Gate Spacing…",        command=self._gate_spacing_dialog)
         em.add_command(label="Set Radar Location…",       command=self._set_location_dialog)
         em.add_separator()
-        em.add_command(label="Despeckle (DREADER)…", command=self._despeckle_dialog)
-        em.add_command(label="Unfold / dealias (DREADER)…", command=self._unfold_dialog)
-        em.add_command(label="Deglitch (DREADER)…", command=self._deglitch_dialog)
-        em.add_command(label="GateFilter…",         command=self._open_gatefilter_dialog)
+        qm = self._mk_menu(em)                      # data cleaning tools, grouped in their own submenu
+        qm.add_command(label="Despeckle (DREADER)…", command=self._despeckle_dialog)
+        qm.add_command(label="Unfold / dealias (DREADER)…", command=self._unfold_dialog)
+        qm.add_command(label="Deglitch (DREADER)…", command=self._deglitch_dialog)
+        qm.add_command(label="GateFilter…",         command=self._open_gatefilter_dialog)
+        qm.add_command(label="Auxiliary tools (ring, surface, motion, mask)…", command=self._solo_edit_dialog)
+        qm.add_command(label="Clutter mask (multi-condition)…", command=self._clutter_dialog)
+        em.add_cascade(label="Quality control", menu=qm)
         em.add_separator()
         em.add_command(label="Export CfRadial…",   command=lambda: self._open_cfrad_export())
         self._dorade_dreader = tk.BooleanVar(value=True)
@@ -3961,6 +5181,9 @@ class GURTVispy(tk.Tk):
         em.add_checkbutton(label="   DORADE export: DREADER-compatible range block",
                            variable=self._dorade_dreader)
         em.add_command(label="Export NEXRAD (Msg31)…", command=lambda: self._open_nexrad_export())
+        em.add_separator()
+        em.add_command(label="Export Settings…", command=self.open_export_settings)
+        em.add_command(label="Export with current settings", accelerator="Ctrl+E", command=self.export_now)
         em.add_separator()
         em.add_command(label="Batch Boundary Edit (Folder)…",
                        command=self._open_batch_boundary_dialog)
@@ -3973,21 +5196,41 @@ class GURTVispy(tk.Tk):
         am.add_command(label="Axisymmetric patch: pick center on PPI…", command=self._axisym.begin_pick)
         am.add_command(label="Axisymmetric patch settings…",            command=self._axisym.open_settings)
         am.add_command(label="Clear axisymmetric overlay",              command=self._axisym.clear)
+        if self._vad is not None:
+            am.add_command(label="VAD analysis (winds, divergence, deformation)…", command=self._vad.open)
+        am.add_separator()
+        am.add_command(label="Taste Test Widget…  (then Ctrl+click)", command=self._taste.open)
         am.add_separator()
         am.add_command(label="Cross-section: radial (click ray)…",
                        command=lambda: self._xsect.begin_pick("radial"))
         am.add_command(label="Cross-section: angular (click arc center)…",
                        command=lambda: self._xsect.begin_pick("angular"))
         am.add_command(label="Cross-section settings…",                 command=self._xsect.open_settings)
+        am.add_separator()
+        am.add_command(label="RHI viewer…",                             command=self._rhi.open)
+        am.add_command(label="RHI: click the PPI along the azimuth…",    command=self._rhi.begin_pick)
+        am.add_command(label="Clear RHI line",                          command=self._rhi.clear)
         am.add_command(label="Clear cross-section overlay",             command=self._xsect.clear)
         am.add_separator()
+        am.add_command(label="Wind vectors on PPI: load U / V…",        command=self._vectors.load)
+        am.add_command(label="Wind vector settings…",                   command=self._vectors.open_settings)
+        am.add_command(label="Clear wind vectors",                      command=self._vectors.clear)
+        am.add_separator()
         am.add_command(label="Vortex tracking: draw search box…",       command=self._detect.begin_box)
+        am.add_command(label="Vortex tracking: manual mode (click each frame)…", command=self._detect.manual_panel)
         am.add_command(label="Re-run box tracking",                     command=self._detect.rerun_box)
         am.add_command(label="Vortex detection: this sweep (all couplets)", command=self._detect.run_sweep)
         am.add_command(label="Vortex detection + tracking: all vortices, folder…",
                        command=self._detect.run_folder)
+        am.add_command(label="Vortex time–height plots (ΔV, vorticity)…", command=self._detect.show_time_height)
         am.add_command(label="Vortex detection / tracking settings…",   command=self._detect.open_settings)
         am.add_command(label="Clear vortex detections and box",         command=self._detect.clear)
+        try:
+            import asce7_dialog as _a7d                  # full release only
+            am.add_separator()
+            am.add_command(label="Tornado loads (ASCE 7-22 Chapter 32)…", command=lambda: _a7d.Asce7Dialog(self))
+        except ImportError:
+            pass
         mb.add_cascade(label="Analysis", menu=am)
 
         # Recipe: steps applied in this session can be saved as a JSON recipe and
@@ -3995,11 +5238,19 @@ class GURTVispy(tk.Tk):
         self._recipe_steps = []
         self._recipe_record = tk.BooleanVar(value=True)
         rm = self._mk_menu(mb)
+        rm.add_command(label="Cookbook…",           command=self._cookbook.open)
+        rm.add_command(label="Suggest fixes…",      command=self._suggest_fixes)
+        rm.add_separator()
         rm.add_checkbutton(label="Record applied steps", variable=self._recipe_record)
         rm.add_command(label="Show recipe…",        command=self._recipe_show)
         rm.add_command(label="Save recipe…",        command=self._recipe_save)
         rm.add_command(label="Remove last step",    command=self._recipe_pop)
         rm.add_command(label="Clear recipe",        command=self._recipe_clear)
+        rm.add_separator()
+        self._edit_log = []
+        rm.add_command(label="Show edit log…",      command=self._edit_log_show)
+        rm.add_command(label="Save edit log…",      command=self._edit_log_save)
+        rm.add_command(label="Clear edit log",      command=self._edit_log_clear)
         mb.add_cascade(label="Recipe", menu=rm)
 
         self._cm_menu = self._mk_menu(mb)
@@ -4020,6 +5271,24 @@ class GURTVispy(tk.Tk):
             cols_sub.add_command(label=str(n), command=lambda n=n: self.set_layout_cols(n))
         lm.add_cascade(label="Columns…", menu=cols_sub)
         mb.add_cascade(label="Layout", menu=lm)
+        hm = self._mk_menu(mb)
+        hm.add_command(label="Acceleration status…", command=self.show_accel_status)
+        mb.add_cascade(label="Help", menu=hm)
+
+    def show_accel_status(self):
+        """Help ▸ Acceleration status: which libgurt, C DORADE parser, GPU and renderer are really in use."""
+        import accel_status
+        txt = accel_status.report(self)
+        win = tk.Toplevel(self)
+        win.title("Acceleration status")
+        box = tk.Text(win, width=100, height=30, wrap="word")
+        box.insert("1.0", txt)
+        box.config(state="disabled")
+        box.pack(fill="both", expand=True, padx=6, pady=6)
+        def _copy():
+            self.clipboard_clear()
+            self.clipboard_append(txt)
+        ttk.Button(win, text="Copy to clipboard", command=_copy).pack(pady=(0, 6))
 
     def _rebuild_cmap_menu(self):
         m = self._cm_menu
@@ -4038,9 +5307,12 @@ class GURTVispy(tk.Tk):
         if panel is None:
             return
         panel.cmap_override = name
+        pr = _pal_range(name)
+        if pr is not None:                       # a palette file's colors belong to its own value range
+            panel.vmin_var.set(f"{pr[0]:g}")
+            panel.vmax_var.set(f"{pr[1]:g}")
         self._schedule_refresh()
 
-    # ── Layout ────────────────────────────────────────────────────────────────
 
     def _build_layout(self):
         # Status bar
@@ -4048,7 +5320,7 @@ class GURTVispy(tk.Tk):
         sb.pack(fill="x", side="bottom")
         sb.pack_propagate(False)
 
-        self.cursor_var = tk.StringVar(value="Cursor: —")
+        self.cursor_var = tk.StringVar(value="Hold Ctrl over the radar for the cursor readout")
         tk.Label(sb, textvariable=self.cursor_var,
                  bg=BAR_BG, fg="#000", font=("Courier", 9),
                  anchor="w", padx=6).pack(side="left")
@@ -4079,7 +5351,6 @@ class GURTVispy(tk.Tk):
 
         self._build_panel_grid(rows=1, cols=1)
 
-    # ── Panel grid / layout management ──────────────────────────────────────
 
     def _build_panel_grid(self, rows: int, cols: int):
         """
@@ -4225,19 +5496,25 @@ class GURTVispy(tk.Tk):
         self.bind("<Down>",      lambda _: self._change_sweep(-1))
         self.bind("<Escape>",    lambda _: self._on_escape_key())
         self.bind("<Return>",    lambda _: self._apply_boundary_edit())
+        for _k in ("Control_L", "Control_R"):
+            self.bind(f"<KeyPress-{_k}>", self._ctrl_down, add="+")
+            self.bind(f"<KeyRelease-{_k}>", self._ctrl_up, add="+")
+        self.bind("<FocusOut>", self._ctrl_up, add="+")
         self.bind("<Control-o>", lambda _: self.open_file())
         self.bind("<Control-d>", lambda _: self.open_folder())
         self.bind("<Control-s>", lambda _: self.save_image())
+        self.bind("<Control-e>", lambda _: self.export_now())
+        self.bind("<Control-E>", lambda _: self.export_now())
         self.bind("<Control-z>", lambda _: self._undo_brush())
         self.bind("<Control-y>", lambda _: self._redo_brush())
         self.after(100, self.focus_set)
 
-    # ── Navigation ────────────────────────────────────────────────────────────
 
     def _change_file(self, delta):
         if not self.file_list:
             return
         self.file_index = (self.file_index + delta) % len(self.file_list)
+        self._nav_dir = 1 if delta > 0 else -1              # which neighbor to prefetch after this load
         self._schedule_load()
 
     def _change_sweep(self, delta):
@@ -4258,13 +5535,12 @@ class GURTVispy(tk.Tk):
             self.after_cancel(self._refresh_id)
         self._refresh_id = self.after_idle(self.refresh_plot)
 
-    # ── File I/O ──────────────────────────────────────────────────────────────
 
     def open_file(self):
         path = filedialog.askopenfilename(
             title="Open Radar File",
             filetypes=[
-                ("Radar files", "*.nc *.h5 *.buf *.raw *.gz *.HDF5 *.hdf5 swp.*"),
+                ("Radar files", "*.nc *.h5 *.buf *.raw *.gz *.HDF5 *.hdf5 *.cdf swp.*"),
                 ("DORADE",      "swp.*"),
                 ("All files",   "*.*"),
             ])
@@ -4279,9 +5555,26 @@ class GURTVispy(tk.Tk):
         if d:
             self.load_folder(d)
 
+    def _save_file_list(self):
+        """Write the paths of the files in the open folder to a .txt (one per line) for `gurt_cli oban @list.txt`."""
+        files = list(getattr(self, "file_list", []) or [])
+        if not files:
+            messagebox.showwarning("File list", "Open a folder first.")
+            return
+        out = filedialog.asksaveasfilename(title="Save file list", defaultextension=".txt",
+                                           filetypes=[("Text file", "*.txt")], initialfile="file_list.txt")
+        if not out:
+            return
+        import scan_tools
+        scan_tools.write_file_list(files, out)
+        try:
+            self.cursor_var.set(f"File list: {len(files)} file(s) -> {out}")
+        except Exception:
+            pass
+
     def open_iq_beta_file(self):
-        """File ▸ Open I/Q File (Beta)… — raw Vaisala rvp8/rvpts I/Q dumps,
-        moments computed on the fly via calcIQ.IQMoments. Everything else
+        """File ▸ Open I/Q File (Beta)… — raw I/Q time series (IWRF, Vaisala
+        RVP8, RadarKit, SMG1, frxxIQ), moments computed on the fly by IQ_beta.iq_moments. Everything else
         (dialog, product list, loader) lives in the IQ_beta/ package so it
         doesn't bloat this file; imported lazily here so a missing/broken
         IQ_beta package can't break normal file loading for anyone not
@@ -4303,7 +5596,7 @@ class GURTVispy(tk.Tk):
                                 for e in FILE_EXTENSIONS)
                 is_dorade = any(f.lower().startswith(p)
                                 for p in _DORADE_NAME_PREFIXES)
-                if is_ext or is_dorade:
+                if is_ext or is_dorade or _radar_by_content(os.path.join(root, f)):
                     files.append(os.path.join(root, f))
         self.file_list  = sorted(files)
         self.file_index = 0
@@ -4312,6 +5605,99 @@ class GURTVispy(tk.Tk):
         else:
             messagebox.showwarning("No files",
                                    f"No radar files found in:\n{folder}")
+
+    # Once a file is on screen the next few files in the direction of travel are read on background threads, so stepping
+    # through an archive only has to build the display. GURT_PREFETCH_AHEAD (default 3) is how many files ahead, and
+    # GURT_PREFETCH_MB (default 1200) caps the combined size of the files held ready (file size is the measure; the
+    # nearest files are kept first). A prefetched volume is used only if the file's size and modification time are
+    # unchanged. GURT_PREFETCH=0 turns it off. Files over _PREFETCH_MAX_BYTES are not prefetched, and at most
+    # _PREFETCH_THREADS reads run at once so a slow disk is not flooded.
+
+    _PREFETCH_MAX_BYTES = 600 * 1024 * 1024
+    _PREFETCH_THREADS = threading.Semaphore(2)
+    _prefetch = None                         # {path: record}, created on first use
+    _prefetch_lock = threading.Lock()
+    PREFETCH_STATS = {"hit": 0, "miss": 0, "started": 0}
+
+    @staticmethod
+    def _file_sig(path):
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _env_int(name, default):
+        try:
+            return max(0, int(os.environ.get(name, default)))
+        except ValueError:
+            return default
+
+    def _start_prefetch(self, slot):
+        if os.environ.get("GURT_PREFETCH") == "0" or self._load_fn is None:
+            return
+        n = len(self.file_list)
+        ahead = min(self._env_int("GURT_PREFETCH_AHEAD", 3), n - 1)
+        if ahead < 1:
+            return
+        budget = self._env_int("GURT_PREFETCH_MB", 1200) * 1024 * 1024
+        handles = getattr(self._load_fn, "handles", None)
+        step = getattr(self, "_nav_dir", 1)
+        want, used = [], 0
+        for k in range(1, ahead + 1):
+            path = self.file_list[(slot + step * k) % n]
+            if handles is not None and handles(path):
+                break                       # I/Q series: IQ_beta.iq_folder does its own read-ahead
+            sig = self._file_sig(path)
+            if sig is None or sig[1] > self._PREFETCH_MAX_BYTES or (want and used + sig[1] > budget):
+                break
+            want.append((path, sig))
+            used += sig[1]
+        todo = []
+        with self._prefetch_lock:
+            if self._prefetch is None:
+                self._prefetch = {}
+            keep = {p for p, _ in want}
+            for p in [p for p in self._prefetch if p not in keep]:
+                del self._prefetch[p]       # no longer ahead of us: let the volume go
+            for path, sig in want:
+                cur = self._prefetch.get(path)
+                if cur is not None and cur["sig"] == sig:
+                    continue
+                rec = {"path": path, "sig": sig, "done": threading.Event(), "volume": None}
+                self._prefetch[path] = rec
+                todo.append(rec)
+        if not todo:
+            return
+        load = self._load_fn
+        GURTVispy.PREFETCH_STATS["started"] += len(todo)
+
+        def _run():
+            for rec in todo:                # nearest file first
+                with GURTVispy._PREFETCH_THREADS:
+                    try:
+                        with self._prefetch_lock:
+                            if (self._prefetch or {}).get(rec["path"]) is not rec:
+                                continue    # dropped meanwhile
+                        rec["volume"] = load(rec["path"])
+                    except Exception:
+                        rec["volume"] = None    # the normal load will report the error when the file is opened
+                    finally:
+                        rec["done"].set()
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _take_prefetch(self, path):
+        """The prefetched volume for *path*, or None. Waits for a read that is already under way."""
+        with self._prefetch_lock:
+            rec = (self._prefetch or {}).pop(path, None)
+        if rec is None:
+            return None
+        if not rec["done"].wait(timeout=120):
+            return None
+        if rec["volume"] is None or rec["sig"] != self._file_sig(path):
+            return None
+        return rec["volume"]
 
     def load_current_file(self):
         if not self.file_list:
@@ -4338,9 +5724,11 @@ class GURTVispy(tk.Tk):
         generation = self._load_generation
 
         def _background():
-            # ── Step 1: file I/O (can be slow for large files) ──────────────
             try:
-                volume = self._load_fn(path)
+                volume = self._take_prefetch(path)
+                GURTVispy.PREFETCH_STATS["hit" if volume is not None else "miss"] += 1
+                if volume is None:
+                    volume = self._load_fn(path)
             except Exception as e:
                 _msg = str(e)
                 self.after(0, lambda m=_msg: (
@@ -4351,8 +5739,7 @@ class GURTVispy(tk.Tk):
                 ))
                 return
 
-            # ── Step 2: CPU-heavy render prep for the first sweep ────────────
-            # Build geometry + face colours off the main thread so the first
+            # Build geometry + face colors off the main thread so the first
             # show_cached_render call is near-instant on the main thread.
             si = max(0, min(len(volume.sweeps) - 1,
                             self.sweep_index.get()))
@@ -4382,8 +5769,12 @@ class GURTVispy(tk.Tk):
                         used.add(chosen)
 
             # Pre-build geometry (shared across fields for this sweep).
+            use_tex = (not is_rhi and _pt is not None and _TEXTURE_RENDER
+                       and _pt.polar_edges(sweep.azimuth, sweep.ranges) is not None)
             try:
-                if is_rhi:
+                if use_tex:
+                    verts = faces = None
+                elif is_rhi:
                     verts, faces = _build_rhi_geometry(sweep.elevation, sweep.ranges)
                 else:
                     verts, faces = _build_ppi_geometry(sweep.azimuth, sweep.ranges)
@@ -4392,7 +5783,7 @@ class GURTVispy(tk.Tk):
                 verts = faces = None
                 nrays = ngates = 0
 
-            # Pre-build face colours for each wanted field.
+            # Pre-build face colors for each wanted field.
             prebuilt = {}  # field_name -> face_colors array
             for fname in wanted_fields:
                 if fname not in sweep.fields:
@@ -4401,15 +5792,15 @@ class GURTVispy(tk.Tk):
                     fi = next((p.current_field_info() for p in self.panels
                                 if p.field_combo.get() == fname), None)
                     if fi is None:
-                        dfl = FIELD_DEFAULTS.get(fname, (fname, -50, 50, "gurt_ref"))
+                        dfl = FIELD_DEFAULTS.get(fname, (fname, -50, 50, "Carbone42"))
                         vmin_f, vmax_f, cmap_name = dfl[1], dfl[2], dfl[3]
                     else:
                         _, _, vmin_f, vmax_f, cmap_name = fi
-                    cmap = resolve_cmap(cmap_name)
+                    cmap = _field_cmap(fname, cmap_name)
                     data = np.asarray(sweep.fields[fname], dtype="float32")
                     r, g = data.shape
                     if r != nrays or g != ngates:
-                        # shape-normalise
+                        # shape-normalize
                         if r < nrays:
                             data = np.vstack([data, np.full((nrays-r, g), np.nan, "float32")])
                         elif r > nrays:
@@ -4418,6 +5809,11 @@ class GURTVispy(tk.Tk):
                             data = np.hstack([data, np.full((data.shape[0], ngates-data.shape[1]), np.nan, "float32")])
                         else:
                             data = data[:, :ngates]
+                    if use_tex:
+                        tp = _tex_product(sweep, data, cmap, vmin_f, vmax_f)
+                        if tp is not None:
+                            prebuilt[fname] = ("TEX", tp, vmin_f, vmax_f, cmap_name)
+                            continue
                     prebuilt[fname] = (
                         _data_to_face_colors(data, cmap, vmin_f, vmax_f),
                         verts, faces,
@@ -4427,7 +5823,6 @@ class GURTVispy(tk.Tk):
                 except Exception:
                     pass
 
-            # ── Step 3: hand results back to the main thread ─────────────────
             def _on_main():
                 if self._load_generation != generation:
                     return  # a newer load superseded this one
@@ -4437,12 +5832,20 @@ class GURTVispy(tk.Tk):
 
                 # Seed the render cache with the pre-built renders so
                 # refresh_plot doesn't have to redo the CPU work.
+                for fname, packed in prebuilt.items():
+                    if isinstance(packed[0], str):
+                        _t, tp, vmin_f, vmax_f, cmap_name = packed
+                        key = self._render_cache_key(si, fname, vmin_f, vmax_f, cmap_name)
+                        self._render_cache[key] = tp
+                        self._touch_render_cache_key(key)
                 if verts is not None:
                     geom_key = ("rhi" if is_rhi else "ppi",) + PPICanvas._geometry_key(
                         None, mode, sweep.elevation if is_rhi else sweep.azimuth, sweep.ranges)
                     self._geometry_cache[geom_key] = (verts, faces)
 
                     for fname, packed in prebuilt.items():
+                        if isinstance(packed[0], str):
+                            continue
                         fc, _v, _f, _mode, vmin_f, vmax_f, cmap_name = packed
                         key = self._render_cache_key(si, fname, vmin_f, vmax_f, cmap_name)
                         self._render_cache[key] = {
@@ -4458,7 +5861,7 @@ class GURTVispy(tk.Tk):
                 self.file_var.set(
                     f"[{slot+1}/{len(self.file_list)}]  "
                     f"{os.path.basename(path)}")
-                self.title(f"GURT Vispy — {os.path.basename(path)}")
+                self.title(f"GURT-view — {os.path.basename(path)}")
 
                 n_sweeps = len(self.volume.sweeps)
                 self.sweep_index.set(min(self.sweep_index.get(),
@@ -4487,12 +5890,14 @@ class GURTVispy(tk.Tk):
                     for panel in self.panels:
                         panel.ppi.reset_camera(self.max_range.get())
                 self.refresh_plot()
+                # read the next file while this one is being looked at (after the first frame is up)
+                self.after(150, lambda g=generation, sl=slot:
+                           self._start_prefetch(sl) if self._load_generation == g else None)
 
             self.after(0, _on_main)
 
         threading.Thread(target=_background, daemon=True).start()
 
-    # ── Stagger detection ────────────────────────────────────────────────────
 
     def _run_stagger_detection(self):
         """Run detect_stagger_nyquist for the *currently active sweep* and
@@ -4536,7 +5941,6 @@ class GURTVispy(tk.Tk):
             except Exception:
                 pass
 
-        # ── Rendering ─────────────────────────────────────────────────────────────
 
     def _current_field_info(self, panel: "PanelState" = None):
         """Convenience wrapper: field info for *panel* (defaults to the
@@ -4569,10 +5973,10 @@ class GURTVispy(tk.Tk):
                 self._clear_panel_colorbar(panel)
                 continue
 
-            cmap = resolve_cmap(cmap_name)
+            cmap = _field_cmap(fname, cmap_name)
             visible_fields.add(fname)
 
-            render = self._get_render_product(si, fname, vmin, vmax, cmap_name, cmap)
+            render = self._get_render_product(si, fname, vmin, vmax, getattr(cmap, "name", cmap_name), cmap)
             panel.ppi.show_cached_render(
                 render,
                 max_range_km     = mr,
@@ -4600,6 +6004,8 @@ class GURTVispy(tk.Tk):
         try:
             self._axisym.sync_visibility(si)
             self._xsect.sync_visibility(si)
+            self._rhi.sync_visibility(si)
+            self._vectors.sync_visibility(si)
             self._detect.sync_visibility(si)
         except Exception:
             import traceback
@@ -4678,7 +6084,13 @@ class GURTVispy(tk.Tk):
         else:
             data = np.full((nrays, ngates), np.nan, dtype="float32")
 
-        use_image = False  # always mesh path: uses true per-ray azimuths
+        tex = _tex_product(sweep, data, cmap, vmin, vmax)
+        if tex is not None:
+            self._render_cache[key] = tex
+            self._touch_render_cache_key(key)
+            return tex
+
+        use_image = False  # mesh path: uses true per-ray azimuths
         if use_image:
             gridded, r0_km, dr_km, da_deg = _grid_ppi_for_image(sweep, data)
             render = {
@@ -4745,7 +6157,8 @@ class GURTVispy(tk.Tk):
             for fname, _label, vmin, vmax, cmap_name in panel_infos:
                 try:
                     self._get_render_product(si, fname, vmin, vmax,
-                                             cmap_name, resolve_cmap(cmap_name))
+                                             getattr(_field_cmap(fname, cmap_name), "name", cmap_name),
+                                             _field_cmap(fname, cmap_name))
                 except Exception:
                     pass
 
@@ -4775,13 +6188,15 @@ class GURTVispy(tk.Tk):
             # n_ticks) always forces a re-render, without re-rendering on
             # every 1px jitter from Tk's geometry manager.
             w_bucket = int(w)   # exact width so the bar always spans the panel
-            key = (getattr(cmap, "name", repr(cmap)), round(float(vmin), 6),
+            key = (_cmap_style_key(), getattr(cmap, "name", repr(cmap)), round(float(vmin), 6),
                    round(float(vmax), 6), str(label), w_bucket, n_ticks)
             if panel._cb_key == key:
                 return
 
+            _ac = (getattr(cmap, "extras", None) or {}).get("annot")
+            _kw = {"tick_color": mcolors.to_hex(parse_color(_ac))} if parse_color(_ac) is not None else {}
             img    = _render_colorbar(cmap, vmin, vmax, label, w, h,
-                                      n_ticks=n_ticks)
+                                      n_ticks=n_ticks, **_kw)
             panel.ppi.set_colorbar(img)
             panel._cb_key = key
         except Exception:
@@ -4795,54 +6210,64 @@ class GURTVispy(tk.Tk):
         panel.ppi.set_colorbar(None)
         panel._cb_key = None
 
-    # ── Cursor ────────────────────────────────────────────────────────────────
 
-    def _update_cursor(self, panel: "PanelState", x_km: float, y_km: float):
+    def _update_cursor(self, panel: "PanelState", x_km: float, y_km: float, px=None, py=None):
+        """Ctrl-hold readout: position, range / azimuth, then the value of each field shown in the panels at the gate under
+        the cursor, drawn on the PPI canvas next to the pointer."""
+        lines = self._cursor_lines(panel, x_km, y_km)
+        if px is None:
+            px, py = (getattr(self, "_last_hover", (None, 0, 0))[1:3])
+        panel.ppi.show_hover(lines, px, py)
+
+    def _cursor_lines(self, panel, x_km, y_km):
         r_km  = math.sqrt(x_km**2 + y_km**2)
         fi    = panel.current_field_info()
         si    = self.sweep_index.get()
         sweep = (self.volume.sweeps[si]
                  if self.volume and 0 <= si < len(self.volume.sweeps) else None)
         is_rhi = sweep is not None and getattr(sweep, "scan_type", "ppi") == "rhi"
-
         if is_rhi:
             el = math.degrees(math.atan2(y_km, x_km))
             az = float(np.nanmedian(sweep.azimuth)) if sweep is not None else 0.0
+            lines = [f"r {r_km:.1f} km   el {el:.1f}\u00b0   az {az:.1f}\u00b0"]
         else:
             az = (90.0 - math.degrees(math.atan2(y_km, x_km))) % 360.0
-            el = 0.0
-
-        val_str = ""
-        if fi and sweep is not None:
-            fname = fi[0]
-            if fname in sweep.fields and sweep.azimuth is not None:
-                r_arr = sweep.ranges / 1000.0
-                if is_rhi:
-                    el_arr = sweep.elevation
-                    el_d   = np.abs(el_arr - el)
-                    ai     = int(np.argmin(el_d))
-                else:
-                    az_arr = sweep.azimuth
-                    az_d   = np.abs((az_arr - az + 180) % 360 - 180)
-                    ai     = int(np.argmin(az_d))
-                ri = int(np.argmin(np.abs(r_arr - r_km)))
-                try:
-                    v = float(sweep.fields[fname][ai, ri])
-                    val_str = (f"  val={v:.2f}" if np.isfinite(v)
-                               else "  val=NaN")
-                except Exception:
-                    pass
-
+            lines = [f"{x_km:+.1f} km E   {y_km:+.1f} km N", f"r {r_km:.1f} km   az {az:.1f}\u00b0"]
+        if sweep is None or sweep.azimuth is None:
+            return lines
+        r_arr = np.asarray(sweep.ranges) / 1000.0
+        step = float(np.median(np.diff(r_arr))) if r_arr.size > 1 else 0.25
+        if r_km > r_arr[-1] + step or r_km < r_arr[0] - step:
+            return lines + ["outside the sweep"]
         if is_rhi:
-            self.cursor_var.set(
-                f"Cursor: r={r_km:.1f} km  el={el:.1f}°  az={az:.1f}°"
-                f"{val_str}  [{fi[1] if fi else ''}]")
+            ai = int(np.argmin(np.abs(np.asarray(sweep.elevation) - el)))
         else:
-            self.cursor_var.set(
-                f"Cursor: {x_km:+.1f} km E  {y_km:+.1f} km N  "
-                f"(r={r_km:.1f} km  az={az:.1f}°){val_str}  [{fi[1] if fi else ''}]")
+            ai = int(np.argmin(np.abs((np.asarray(sweep.azimuth) - az + 180) % 360 - 180)))
+        ri = int(np.argmin(np.abs(r_arr - r_km)))
+        # Only the field(s) on screen: one per panel (1, 2 or 4 panels), in panel order, no duplicates.
+        names = list(dict.fromkeys(q.field_combo.get() for q in self.panels))
+        names = [n for n in names if n and n in sweep.fields]
+        w = max((len(n) for n in names), default=0)
+        for name in names:
+            try:
+                v = float(sweep.fields[name][ai, ri])
+                txt = f"{v:.2f}" if np.isfinite(v) else "NaN"
+            except Exception:
+                txt = "-"
+            lines.append(f"{name.ljust(w)}  {txt}")
+        return lines
 
-    # ── Right-click menu ──────────────────────────────────────────────────────
+    def _ctrl_down(self, _e=None):
+        h = getattr(self, "_last_hover", None)
+        if h is not None and self.volume is not None:
+            panel, px, py, x_km, y_km = h
+            if panel in self.panels:
+                self._update_cursor(panel, x_km, y_km, px, py)
+
+    def _ctrl_up(self, _e=None):
+        for p in self.panels:
+            p.ppi.hide_hover()
+
 
     def _show_right_click_menu(self, panel: "PanelState", tk_event):
         menu = self._mk_menu(self)
@@ -4858,17 +6283,29 @@ class GURTVispy(tk.Tk):
             for cn in names:
                 cmap_sub.add_command(label=cn,
                                      command=lambda c=cn: self._set_cmap(c))
-        menu.add_cascade(label="Colormap", menu=cmap_sub)
+        pal_sub = self._mk_menu(menu)
+        pal_sub.add_cascade(label="Colormap", menu=cmap_sub)
+        pal_sub.add_command(label="Offset / Scaler…",
+                            command=lambda p=panel, e=tk_event: self._open_palette_range(p, e))
+        pal_sub.add_command(label="Autorange",
+                            command=lambda p=panel, e=tk_event: self._open_palette_range(p, e, auto=True))
+        pal_sub.add_separator()
+        pal_sub.add_command(label="Param & Colors…",
+                            command=lambda p=panel: self._open_param_dialog_current(p))
+        menu.add_cascade(label="Palette", menu=pal_sub)
         menu.add_separator()
         try:
             ax_km, ay_km = panel.ppi._canvas_to_scene(tk_event.x, tk_event.y)
             menu.add_command(label="Axisymmetric patch here",
                              command=lambda p=panel, x=ax_km, y=ay_km: self._axisym.run_at(p, x, y))
             menu.add_command(label="Track vortex: draw search box…", command=self._detect.begin_box)
+            menu.add_command(label="Track vortex: manual mode…", command=self._detect.manual_panel)
             menu.add_command(label="Radial cross-section here",
                              command=lambda p=panel, x=ax_km, y=ay_km: self._xsect.run_at(p, x, y, "radial"))
             menu.add_command(label="Angular cross-section here",
                              command=lambda p=panel, x=ax_km, y=ay_km: self._xsect.run_at(p, x, y, "angular"))
+            menu.add_command(label="RHI along this ray",
+                             command=lambda p=panel, x=ax_km, y=ay_km: self._rhi.run_at(p, x, y))
         except Exception:
             pass
         menu.add_command(label="Open Editor Panel…",
@@ -4883,17 +6320,45 @@ class GURTVispy(tk.Tk):
             menu.grab_release()
             self.after(100, self.focus_set)
 
+    def _open_palette_range(self, panel, tk_event=None, auto=False):
+        """Palette > Offset / Scaler / Autorange window for *panel* (see gui/palette_range.py)."""
+        from palette_range import PaletteRangeWindow
+        x = y = None
+        if tk_event is not None:
+            try:
+                x = panel.ppi._vcanvas.native.winfo_rootx() + tk_event.x + 12
+                y = panel.ppi._vcanvas.native.winfo_rooty() + tk_event.y
+            except Exception:
+                pass
+        w = PaletteRangeWindow.show(self, panel, x, y, defaults=FIELD_DEFAULTS)
+        if auto:
+            w.autorange()
+
     def _reset_zoom(self):
         mr = self.max_range.get()
         for panel in self.panels:
             panel.ppi.reset_camera(mr)
 
-    # ── View helpers ──────────────────────────────────────────────────────────
 
     def _ask_max_range(self):
         self._ask_float("Max range (km):", self.max_range,
                         callback=lambda: (self._reset_zoom(),
                                          self._schedule_refresh()))
+
+    def _refresh_rings(self):
+        for panel in self.panels:
+            try:
+                panel.ppi._ring_view_key = None
+                panel.ppi._schedule_ticks()
+            except Exception:
+                pass
+
+    def _ask_az_label_km(self):
+        self._ask_float("Azimuth label radius (km, 0 = no labels):", self.az_label_km, self._refresh_rings)
+
+    def _ask_ring_label_deg(self):
+        self.ring_label_mode.set("fixed")
+        self._ask_float("Ring label azimuth (degrees clockwise from north):", self.ring_label_deg, self._refresh_rings)
 
     def _refresh_ticks(self):
         for panel in self.panels:
@@ -4905,6 +6370,75 @@ class GURTVispy(tk.Tk):
     def _ask_tick_interval(self):
         self._ask_float("Tick interval (km, 0 = automatic with zoom):", self.tick_interval,
                         callback=self._refresh_ticks)
+
+    def _rebuild_preset_menu(self):
+        m = self._preset_menu
+        m.delete(0, "end")
+        m.add_command(label="Save current view as…", command=self._preset_save)
+        names = sorted(view_presets.load_all())
+        m.add_separator()
+        if not names:
+            m.add_command(label="(no saved presets)", state="disabled")
+        for n in names:
+            m.add_command(label=n, command=lambda n=n: self._preset_apply(n))
+        m.add_separator()
+        dm = self._mk_menu(m)
+        for n in names:
+            dm.add_command(label=n, command=lambda n=n: self._preset_delete(n))
+        m.add_cascade(label="Delete", menu=dm)
+        em = self._mk_menu(m)
+        for n in names:
+            em.add_command(label=n, command=lambda n=n: self._preset_export(n))
+        m.add_cascade(label="Export", menu=em)
+        m.add_command(label="Import from file…", command=self._preset_import)
+
+    def _preset_save(self):
+        from tkinter import simpledialog
+        name = simpledialog.askstring("Save view preset", "Name for this view:", parent=self)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if name in view_presets.load_all() and not messagebox.askyesno(
+                "Replace preset", f"A preset called '{name}' already exists. Replace it?", parent=self):
+            return
+        view_presets.save_named(name, view_presets.capture(self))
+        self._rebuild_preset_menu()
+
+    def _preset_apply(self, name):
+        p = view_presets.load_all().get(name)
+        if not p:
+            return
+        skipped = view_presets.apply(self, p)
+        if skipped:
+            messagebox.showinfo("View preset", "These fields are not in the open volume and were left as they were: "
+                                + ", ".join(skipped), parent=self)
+
+    def _preset_delete(self, name):
+        if messagebox.askyesno("Delete preset", f"Delete the preset '{name}'?", parent=self):
+            view_presets.delete_named(name)
+            self._rebuild_preset_menu()
+
+    def _preset_export(self, name):
+        dest = filedialog.asksaveasfilename(title="Export view preset", defaultextension=".json",
+                                            initialfile=f"{name}.json", filetypes=[("JSON", "*.json")])
+        if dest:
+            view_presets.export_file(name, dest)
+
+    def _preset_import(self):
+        src = filedialog.askopenfilename(title="Import view presets", filetypes=[("JSON", "*.json"), ("All", "*.*")])
+        if not src:
+            return
+        try:
+            added = view_presets.import_file(src)
+        except Exception as e:
+            messagebox.showerror("Import failed", str(e), parent=self)
+            return
+        self._rebuild_preset_menu()
+        messagebox.showinfo("View presets", f"Imported {len(added)} preset(s).", parent=self)
+
+    def _ask_az_interval(self):
+        self._ask_float("Azimuth line interval (degrees, 0 = none):", self.az_interval,
+                        callback=self._schedule_refresh)
 
     def _ask_ring_interval(self):
         self._ask_float("Ring interval (km):", self.ring_interval,
@@ -4926,13 +6460,15 @@ class GURTVispy(tk.Tk):
                 var.set(float(ent.get()))
             except ValueError:
                 pass
-            win.destroy()
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
             if callback:
                 callback()
         ent.bind("<Return>", ok)
         tk.Button(win, text="OK", command=ok, width=8, bg=BAR_BG).pack(pady=4)
 
-    # ── ParamColorDialog integration ──────────────────────────────────────────
 
     def _open_param_dialog_current(self, panel: "PanelState" = None):
         """Open the full field/colormap editor for *panel*'s displayed field
@@ -4956,7 +6492,6 @@ class GURTVispy(tk.Tk):
         ParamColorDialog(self, 0, (fname, label, vmin, vmax, cmap_name),
                          available, on_apply)
 
-    # ── Editor panel ──────────────────────────────────────────────────────────
 
     def _open_editor_panel(self):
         if self._editor_panel_win and self._editor_panel_win.winfo_exists():
@@ -4964,7 +6499,6 @@ class GURTVispy(tk.Tk):
             return
         self._editor_panel_win = EditorPanel(self)
 
-    # ── Brush application ─────────────────────────────────────────────────────
 
     def _brush_gate_indices(self, sweep, x_km: float, y_km: float,
                             radius_km: float):
@@ -4976,7 +6510,6 @@ class GURTVispy(tk.Tk):
         return brushes.apply_brush(self, panel, canvas_x, canvas_y, mode,
                                    resolve_cmap=resolve_cmap)
 
-    # ── Boundary tool application ───────────────────────────────────────────────
     #
     # The boundary tool is the same four edit modes as the brush (unfold /
     # deglitch / gap fill / delete gates) — only the *selection* differs:
@@ -5016,13 +6549,64 @@ class GURTVispy(tk.Tk):
         return changed
 
     def _on_escape_key(self):
-        """Escape cancels an in-progress boundary on any panel, if one
-        exists; otherwise it falls back to the normal "reset zoom"."""
+        """Escape cancels an in-progress boundary on any panel, then clears a selected bin, otherwise it falls back
+        to the normal "reset zoom"."""
         for panel in self.panels:
             if panel.ppi._boundary_points:
                 panel.ppi._clear_boundary()
                 return
+        if self._sel_bin is not None:
+            self.clear_bin()
+            return
         self._reset_zoom()
+
+    def _bin_sweep(self):
+        vol = getattr(self, "volume", None)
+        if vol is None or not vol.sweeps:
+            return None
+        return vol.sweeps[max(0, min(len(vol.sweeps) - 1, self.sweep_index.get()))]
+
+    def select_bin_at(self, panel, x_km, y_km):
+        """Select the gate under (x_km, y_km): black box on every panel; Taste Test follows it when open."""
+        sw = self._bin_sweep()
+        if sw is None or getattr(sw, "scan_type", "ppi") == "rhi":
+            return False
+        from taste_test import locate as _locate_bin
+        loc = _locate_bin(sw, x_km, y_km)
+        if loc is None:
+            self.clear_bin()
+            return False
+        ai, gi = loc[0], loc[1]
+        self._sel_bin = {"sweep": self.sweep_index.get(), "ray": int(ai), "gate": int(gi)}
+        self._update_bin_boxes()
+        self.cursor_var.set(f"Selected bin: ray {ai}, gate {gi}  ({loc[2]:.1f} deg, {loc[3]:.2f} km)   Esc clears")
+        tt = getattr(self, "_taste", None)
+        if tt is not None and tt.is_open:
+            rng = np.asarray(sw.ranges, float) / 1000.0
+            az = np.deg2rad(float(sw.azimuth[ai]))
+            tt.sample(panel, float(rng[gi] * np.sin(az)), float(rng[gi] * np.cos(az)))
+        return True
+
+    def clear_bin(self):
+        self._sel_bin = None
+        self._update_bin_boxes()
+
+    def _update_bin_boxes(self):
+        sb = self._sel_bin
+        corners = None
+        sw = self._bin_sweep()
+        if sb is not None and sw is not None and sb["sweep"] == self.sweep_index.get():
+            try:
+                from taste_test import gate_polygon_km
+                if sb["ray"] < len(sw.azimuth) and sb["gate"] < len(sw.ranges):
+                    corners = gate_polygon_km(sw, sb["ray"], sb["gate"])
+            except Exception:
+                corners = None
+        for panel in self.panels:
+            try:
+                panel.ppi.set_bin_box(corners)
+            except Exception:
+                pass
 
     def _on_boundary_changed(self):
         """Called whenever a boundary vertex is added/removed/cleared on
@@ -5037,8 +6621,6 @@ class GURTVispy(tk.Tk):
             panel.ppi._clear_boundary()
 
 
-    # ── Duplicate field ───────────────────────────────────────────────────────
-
     def _duplicate_field_dialog(self):
         if self.volume is None:
             messagebox.showwarning("Duplicate Field", "No radar data loaded.")
@@ -5048,6 +6630,108 @@ class GURTVispy(tk.Tk):
             available_fields=list(self.volume.field_names),
             on_apply=self._do_duplicate_field,
         )
+
+    def _oban_plot_window(self):
+        """Plots (peaks vs. time, panels, map) of a file written by `gurt_cli oban`, in GURT's plot style."""
+        from oban_plot_window import ObanPlotWindow
+        ObanPlotWindow(self)
+
+    def _oban_dialog(self):
+        """Objective analysis of one sweep's field onto a fine Cartesian grid (Snyder & Bluestein 2014 'OBAN');
+        the result is sampled back onto the sweep's gates as <field>_OBAN."""
+        if self.volume is None:
+            messagebox.showwarning("Objective analysis", "No radar data loaded.")
+            return
+        names = list(self.volume.field_names)
+        from dreader_xsect import is_velocity_field
+        vel = [n for n in names if is_velocity_field(n)] or names
+        win = tk.Toplevel(self)
+        win.title("Objective analysis")
+        win.configure(bg=DLG_BG)
+        win.resizable(False, False)
+        win.transient(self)
+        win.grab_set()
+        pad = dict(padx=10, pady=4)
+        rows = {}
+        def add(r, label, var, kind="entry", values=None, hint=""):
+            tk.Label(win, text=label, bg=DLG_BG, fg=DLG_FG, anchor="w").grid(row=r, column=0, sticky="w", **pad)
+            if kind == "combo":
+                w = ttk.Combobox(win, textvariable=var, values=values, width=18, state="readonly")
+            else:
+                w = tk.Entry(win, textvariable=var, width=12, bg=DLG_ENTRY)
+            w.grid(row=r, column=1, sticky="w", **pad)
+            if hint:
+                tk.Label(win, text=hint, bg=DLG_BG, fg=DLG_HINT2, font=("TkDefaultFont", 8)).grid(row=r, column=2, sticky="w", padx=6)
+            rows[label] = var
+        fv = tk.StringVar(value=vel[0]); add(0, "Field:", fv, "combo", names)
+        mv = tk.StringVar(value="barnes"); add(1, "Method:", mv, "combo", ["barnes", "cressman"])
+        kv = tk.StringVar(value=""); add(2, "Kappa (km²) / Cressman radius (km):", kv, hint="blank = from the data spacing (paper: 0.0097)")
+        gv = tk.StringVar(value="0.3"); add(3, "Gamma:", gv, hint="pass n uses kappa × gamma^(n-1)")
+        pv = tk.StringVar(value="2"); add(4, "Passes:", pv)
+        dv = tk.StringVar(value=""); add(5, "Grid spacing (m):", dv, hint="blank = 0.6 × gate spacing (paper: 15)")
+        view = tk.BooleanVar(value=True)
+        tk.Checkbutton(win, text="Only the part of the sweep in the current view (needed for fine grids)", variable=view,
+                       bg=DLG_BG, fg=DLG_FG, selectcolor=DLG_ABG, activebackground=DLG_ABG, activeforeground=DLG_FG
+                       ).grid(row=6, column=0, columnspan=3, sticky="w", **pad)
+        def ok():
+            try:
+                kappa = float(kv.get()) if kv.get().strip() else None
+                gamma = float(gv.get()); passes = int(pv.get())
+                dx = float(dv.get()) if dv.get().strip() else None
+            except ValueError:
+                messagebox.showwarning("Objective analysis", "Kappa, gamma, passes and spacing must be numbers.", parent=win)
+                return
+            args = (fv.get(), mv.get(), kappa, gamma, passes, dx, bool(view.get()))
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._do_oban(*args)
+        b = tk.Frame(win, bg=DLG_BG); b.grid(row=7, column=0, columnspan=3, pady=8)
+        tk.Button(b, text="Analyze", command=ok, width=10, bg=DLG_BG, fg=DLG_FG, relief="raised").pack(side="left", padx=4)
+        tk.Button(b, text="Cancel", command=win.destroy, width=10, bg=DLG_BG, fg=DLG_FG, relief="raised").pack(side="left", padx=4)
+
+    def _do_oban(self, fname, method, kappa, gamma, passes, dx_m, use_view):
+        from edit import oban
+        si = self.sweep_index.get()
+        if self.volume is None or not (0 <= si < len(self.volume.sweeps)):
+            return
+        sw = self.volume.sweeps[si]
+        if fname not in sw.fields:
+            messagebox.showwarning("Objective analysis", f"Field {fname} is not in this sweep.")
+            return
+        center = half = None
+        if use_view:
+            try:
+                rect = self._active_panel.ppi._visible_rect()
+            except Exception:
+                rect = None
+            if rect:
+                center = (0.5 * (rect[0] + rect[1]), 0.5 * (rect[2] + rect[3]))
+                half = 0.5 * max(rect[1] - rect[0], rect[3] - rect[2])
+        try:
+            r = oban.analyze_sweep(sw, fname, dx_m=dx_m, method=method, kappa=kappa, gamma=gamma, npass=passes,
+                                   center_km=center, half_km=half)
+        except ValueError as e:
+            messagebox.showwarning("Objective analysis", str(e))
+            return
+        out = oban.sample_to_gates(r["z"], r["grid"], sw)
+        name = fname + "_OBAN"
+        sw.fields[name] = out
+        if name not in self.volume.field_names:
+            self.volume.field_names.append(name)
+        for panel in self.panels:
+            vals = list(panel.field_combo["values"])
+            if name not in vals:
+                vals.append(name)
+                panel.field_combo["values"] = vals
+        self._invalidate_render_cache(sweep_index=si, field_name=name)
+        self._schedule_refresh()
+        try:
+            self.cursor_var.set(f"Objective analysis: {name} ({method}, kappa {r['kappa']:.4g}, "
+                                f"{int((~np.ma.getmaskarray(out)).sum())} gates)")
+        except Exception:
+            pass
 
     def _do_duplicate_field(self, src_name, dst_name):
         if not dst_name:
@@ -5068,7 +6752,6 @@ class GURTVispy(tk.Tk):
         self._invalidate_render_cache(field_name=dst_name)
         self._schedule_refresh()
 
-    # ── Smoothed velocity magnitude ───────────────────────────────────────────
 
     def _smooth_velmag_dialog(self):
         if self.volume is None:
@@ -5078,7 +6761,7 @@ class GURTVispy(tk.Tk):
         from dreader_xsect import is_velocity_field
         vel = [n for n in names if is_velocity_field(n)] or names
         win = tk.Toplevel(self)
-        win.title("Smoothed velocity magnitude")
+        win.title("GURT-edit — Smoothed velocity magnitude")
         win.configure(bg=DLG_BG)
         win.resizable(False, False)
         win.transient(self)
@@ -5110,7 +6793,10 @@ class GURTVispy(tk.Tk):
                 messagebox.showwarning("Smoothed velocity magnitude", "Output name is empty.", parent=win)
                 return
             self._detect.settings["swath_smooth_m"] = L      # the wind swath uses the same length
-            win.destroy()
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
             self._do_smooth_velmag(src.get(), L, name)
             self._recipe_add({"op": "smooth_velmag", "field": src.get(), "length_m": float(L),
                               "out": name})
@@ -5144,19 +6830,47 @@ class GURTVispy(tk.Tk):
         self._invalidate_render_cache(field_name=dst)
         self._schedule_refresh()
 
-    # ── Recipe recording (see gurt_recipe.py / gurt_cli.py) ───────────────────
 
     def _recipe_add(self, step):
         if not getattr(self, "_recipe_record", None) or not self._recipe_record.get():
             return
         self._recipe_steps.append(step)
         self.cursor_var.set(f"Recipe: {len(self._recipe_steps)} step(s) recorded")
+        self._cookbook.refresh()
+
+    def _suggest_fixes(self):
+        SuggestDialog(self).open()
+
+    def _cookbook_record_boundary(self, fname, mode, vertices_km, sweeps=None):
+        """Record a boundary edit as a replayable region_edit step. Only the modes that are a pure function of
+        position (delete, unfold toward a fixed center) can be replayed; the others stay in the edit log."""
+        poly = [[round(float(x), 3), round(float(y), 3)] for x, y in vertices_km]
+        step = {"op": "region_edit", "field": fname, "region": {"polygon": poly}}
+        if sweeps is not None:
+            step["sweeps"] = str(int(sweeps))
+        if mode == "delete_gate":
+            step["mode"] = "delete"
+        elif mode == "unfold_brush":
+            nyq = self._brush_nyquist.get()
+            if nyq <= 0:
+                nyq = (self._stagger_short_nyq.get() or self._stagger_fixed_nyq.get() or 0.0)
+            cm = getattr(self, "_unfold_center_mode", None)
+            if cm is not None and cm.get() == "auto":
+                ctr = (2.0 * self._unfold_fold_multiplier.get() - 1.0) * nyq * (-1 if self._unfold_negative_center.get() else 1)
+            else:
+                ctr = self._brush_center.get()
+            if nyq <= 0:
+                return
+            step.update({"mode": "unfold_center", "nyquist": float(nyq), "center": float(ctr)})
+        else:
+            return
+        self._recipe_add(step)
 
     def _recipe_text(self):
         import gurt_recipe as gr
-        if not self._recipe_steps:
+        if not active_steps(self._recipe_steps):
             return "(no steps recorded yet)"
-        rec = gr.validate_recipe(gr.new_recipe(self._recipe_steps))
+        rec = gr.validate_recipe(gr.new_recipe(active_steps(self._recipe_steps)))
         return "\n".join(f"{i}. {gr.describe_step(s)}" for i, s in enumerate(rec["steps"], 1))
 
     def _recipe_show(self):
@@ -5166,14 +6880,16 @@ class GURTVispy(tk.Tk):
         if self._recipe_steps:
             self._recipe_steps.pop()
         self.cursor_var.set(f"Recipe: {len(self._recipe_steps)} step(s)")
+        self._cookbook.refresh()
 
     def _recipe_clear(self):
         self._recipe_steps.clear()
         self.cursor_var.set("Recipe cleared")
+        self._cookbook.refresh()
 
     def _recipe_save(self):
         import gurt_recipe as gr
-        if not self._recipe_steps:
+        if not active_steps(self._recipe_steps):
             messagebox.showinfo("Save recipe", "No steps recorded yet. Apply a tool "
                                 "(Despeckle, Smoothed velocity magnitude) with Record on first.")
             return
@@ -5183,16 +6899,15 @@ class GURTVispy(tk.Tk):
         if not path:
             return
         try:
-            gr.save_recipe(gr.validate_recipe(gr.new_recipe(self._recipe_steps)), path)
+            gr.save_recipe(gr.validate_recipe(gr.new_recipe(active_steps(self._recipe_steps))), path)
         except Exception as e:
             messagebox.showerror("Save recipe", str(e))
             return
         messagebox.showinfo("Save recipe",
-                            f"Saved {len(self._recipe_steps)} step(s) to:\n{path}\n\n"
+                            f"Saved {len(active_steps(self._recipe_steps))} step(s) to:\n{path}\n\n"
                             f"Run it over a folder with:\n"
                             f"python gurt_cli.py run \"{os.path.basename(path)}\" <input folder> -o <output folder>")
 
-    # ── Unfold (DREADER dealias_parm) ─────────────────────────────────────────
 
     def _unfold_dialog(self):
         if self.volume is None:
@@ -5201,7 +6916,7 @@ class GURTVispy(tk.Tk):
         names = list(self.volume.field_names)
         fi = self._active_panel.current_field_info() if getattr(self, "_active_panel", None) else None
         win = tk.Toplevel(self)
-        win.title("Unfold / dealias (DREADER)")
+        win.title("GURT-edit — Unfold / dealias (DREADER)")
         win.configure(bg=DLG_BG)
         win.resizable(False, False)
         win.transient(self)
@@ -5220,6 +6935,14 @@ class GURTVispy(tk.Tk):
         ref = tk.BooleanVar(value=False)
         tk.Checkbutton(win, text="Use previous sweep as reference", variable=ref, bg=DLG_BG, fg=DLG_FG,
                        activebackground=DLG_BG, selectcolor=DLG_ENTRY).grid(row=4, column=0, columnspan=2, sticky="w", **pad)
+        mpos = tk.StringVar(value=last.get("mpos", "0")); mneg = tk.StringVar(value=last.get("mneg", "0"))
+        wdir = tk.StringVar(value=last.get("wdir", "")); wspd = tk.StringVar(value=last.get("wspd", ""))
+        for r, (lab, var) in enumerate([("Max + folds per gate (0 = unlimited):", mpos),
+                                        ("Max - folds per gate (0 = unlimited):", mneg),
+                                        ("Reference wind from (deg, blank = none):", wdir),
+                                        ("Reference wind speed (m/s):", wspd)], 9):
+            tk.Label(win, text=lab, bg=DLG_BG, fg=DLG_FG).grid(row=r, column=0, sticky="w", **pad)
+            tk.Entry(win, textvariable=var, width=8, bg=DLG_ENTRY).grid(row=r, column=1, sticky="w", **pad)
         scope = tk.StringVar(value="All sweeps")
         ttk.Combobox(win, textvariable=scope, values=["Current sweep", "All sweeps"], state="readonly",
                      width=14).grid(row=5, column=1, **pad)
@@ -5230,24 +6953,141 @@ class GURTVispy(tk.Tk):
         tk.Label(win, text="Each gate is compared with the median of the previous good gates on its ray; "
                  "if off by more than threshold x Nyquist it is stepped by 2 x Nyquist toward it.",
                  bg=DLG_BG, fg=DLG_HINT2, wraplength=380, justify="left").grid(row=7, column=0, columnspan=2, **pad)
+        azr = tk.StringVar(value=last.get("azr", "0"))
+        shear = tk.BooleanVar(value=last.get("shear", False))
+        prot = tk.BooleanVar(value=last.get("prot", False)); pkm = tk.StringVar(value=last.get("pkm", "1.5"))
+        tk.Label(win, text="Neighboring rays added to the reference (0 = off):", bg=DLG_BG, fg=DLG_FG).grid(row=13, column=0, sticky="w", **pad)
+        tk.Entry(win, textvariable=azr, width=8, bg=DLG_ENTRY).grid(row=13, column=1, sticky="w", **pad)
+        tk.Checkbutton(win, text="Shear-aware: leave a gate that is continuous with a neighbor", variable=shear, bg=DLG_BG, fg=DLG_FG,
+                       activebackground=DLG_BG, selectcolor=DLG_ENTRY).grid(row=14, column=0, columnspan=2, sticky="w", **pad)
+        pf = tk.Frame(win, bg=DLG_BG); pf.grid(row=15, column=0, columnspan=2, sticky="w", **pad)
+        tk.Checkbutton(pf, text="Protect tracked vortices, window (km):", variable=prot, bg=DLG_BG, fg=DLG_FG,
+                       activebackground=DLG_BG, selectcolor=DLG_ENTRY).pack(side="left")
+        tk.Entry(pf, textvariable=pkm, width=6, bg=DLG_ENTRY).pack(side="left", padx=4)
+        tk.Label(win, text="A reference wind (uniform flow, direction it blows FROM) replaces the previous-sweep reference; "
+                 "a fold limit stops a gate being stepped more than that many times in one direction. Neighboring rays stop one "
+                 "bad fold running down a whole ray; shear-aware only unfolds gates that fit neither direction. Protect never "
+                 "changes gates near a detection from Vortex tracking (use on data that is already unfolded there).",
+                 bg=DLG_BG, fg=DLG_HINT2, wraplength=380, justify="left").grid(row=16, column=0, columnspan=2, **pad)
+        uinfo = tk.StringVar(value="")
+        tk.Label(win, textvariable=uinfo, bg=DLG_BG, fg=DLG_FG, font=("TkDefaultFont", 8, "bold"), wraplength=380,
+                 justify="left").grid(row=17, column=0, columnspan=2, padx=10, sticky="w")
+
+        def extra():
+            az_ = int(float(azr.get() or 0))
+            if az_ < 0 or (shear.get() and az_ == 0):
+                raise ValueError
+            return {"az_rays": az_, "shear_aware": bool(shear.get()),
+                    "protect_km": float(pkm.get()) if prot.get() else None}
+
+        def opts():
+            r_, t_ = int(rad.get()), float(thr.get())
+            nq_ = float(nyq.get()) if nyq.get().strip() else None
+            mp_, mn_ = int(float(mpos.get() or 0)), int(float(mneg.get() or 0))
+            wind_ = (float(wdir.get()), float(wspd.get() or 0)) if wdir.get().strip() else None
+            if r_ < 0 or t_ <= 0 or mp_ < 0 or mn_ < 0:
+                raise ValueError
+            return r_, t_, nq_, mp_, mn_, wind_
+
+        def preview():
+            try:
+                r_, t_, nq_, mp_, mn_, wind_ = opts()
+                ex_ = extra()
+            except ValueError:
+                uinfo.set("Check the numbers (radius, threshold, folds, wind, neighboring rays; shear-aware needs 1 or more rays).")
+                return
+            n = self._unfold_preview(fld.get(), r_, t_, nq_, mp_, mn_, wind_, **ex_)
+            uinfo.set(f"Field {fld.get()} is not in this sweep, or it has no Nyquist (enter one)." if n is None
+                      else f"Would unfold {n} gate(s) on this sweep (marked red).")
 
         def apply():
             try:
-                r_, t_ = int(rad.get()), float(thr.get())
-                nq_ = float(nyq.get()) if nyq.get().strip() else None
-                if r_ < 0 or t_ <= 0:
-                    raise ValueError
+                r_, t_, nq_, mp_, mn_, wind_ = opts()
+                ex_ = extra()
             except ValueError:
-                messagebox.showwarning("Unfold", "Radius must be a non-negative integer, threshold a positive number.", parent=win)
+                messagebox.showwarning("Unfold", "Radius, folds, neighboring rays >= 0 integers; threshold positive; wind and window numeric; "
+                                       "shear-aware needs at least 1 neighboring ray.", parent=win)
                 return
-            self._unfold_last = {"radius": rad.get(), "thresh": thr.get(), "nyq": nyq.get()}
-            self._do_unfold(fld.get(), r_, t_, nq_, ref.get(), scope.get() == "All sweeps", dst.get().strip())
-        bf = tk.Frame(win, bg=DLG_BG); bf.grid(row=8, column=0, columnspan=2, pady=8)
-        tk.Button(bf, text="Apply", width=10, command=apply, bg=DLG_ABG).pack(side="left", padx=6)
-        tk.Button(bf, text="Close", width=10, command=win.destroy, bg=DLG_ABG).pack(side="left", padx=6)
+            self._unfold_last = {"radius": rad.get(), "thresh": thr.get(), "nyq": nyq.get(), "mpos": mpos.get(),
+                                 "mneg": mneg.get(), "wdir": wdir.get(), "wspd": wspd.get(), "azr": azr.get(),
+                                 "shear": shear.get(), "prot": prot.get(), "pkm": pkm.get()}
+            self._despeckle_clear_preview()
+            self._do_unfold(fld.get(), r_, t_, nq_, ref.get(), scope.get() == "All sweeps", dst.get().strip(),
+                            max_pos=mp_, max_neg=mn_, wind=wind_, **ex_)
 
-    def _do_unfold(self, fname, radius, thresh, nyq_override, use_ref, all_sweeps, dst):
-        from edit.unfold import unfold_field, match_reference
+        def uclose():
+            self._despeckle_clear_preview()
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", uclose)
+        bf = tk.Frame(win, bg=DLG_BG); bf.grid(row=18, column=0, columnspan=2, pady=8)
+        tk.Button(bf, text="Preview", width=10, command=preview, bg=DLG_ABG).pack(side="left", padx=6)
+        tk.Button(bf, text="Apply", width=10, command=apply, bg=DLG_ABG).pack(side="left", padx=6)
+        tk.Button(bf, text="Close", width=10, command=uclose, bg=DLG_ABG).pack(side="left", padx=6)
+
+    def _unfold_protect(self, vol, si, km):
+        """Mask of gates within *km* of the Vortex-tracking detections on sweep *si* of the loaded file (None = no
+        detections there or protection off)."""
+        det = getattr(self, "_detect", None)
+        if km is None or det is None or not getattr(det, "dets", None):
+            return None
+        from edit.unfold import protect_mask
+        cur = os.path.basename(str(self.file_list[self.file_index])) if self.file_list else ""
+        cs = [(d["x_km"], d["y_km"]) for d in det.dets
+              if d.get("sweep") == si and os.path.basename(str(d.get("file", ""))) == cur and "x_km" in d]
+        return protect_mask(vol.sweeps[si], cs, km) if cs else None
+
+    def _unfold_sweep_args(self, vol, si, fname, target, nyq_override, use_ref, wind):
+        """(nyquist, ref, rmap, gmap) for unfolding sweep *si*; nyquist is None when the file has none."""
+        from edit.unfold import match_reference
+        sw = vol.sweeps[si]
+        nq = nyq_override
+        if nq is None:
+            for ip in (getattr(sw, "instrument_parameters", None), getattr(vol, "instrument_parameters", None)):
+                try:
+                    d = np.asarray(ip["nyquist_velocity"]["data"], dtype=float)
+                    d = d[np.isfinite(d) & (d > 0)]
+                    if d.size:
+                        nq = float(np.median(d)); break
+                except (KeyError, TypeError, IndexError):
+                    pass
+        ref = rmap = gmap = None
+        if wind is not None:
+            from edit.solo_ops import wind_reference
+            m = sw.fields[fname]
+            ref, rmap, gmap = wind_reference(m.shape, sw.azimuth, sw.elevation, wind[0], wind[1])
+        elif use_ref:
+            for pj in range(si - 1, -1, -1):
+                ps = vol.sweeps[pj]
+                if (fname in ps.fields and getattr(ps, "scan_type", "ppi") != "rhi"
+                        and abs(float(ps.fixed_angle) - float(sw.fixed_angle)) < 10.0):
+                    ref = ps.fields[target] if target in ps.fields else ps.fields[fname]
+                    rmap, gmap = match_reference(sw.azimuth, sw.ranges, ps.azimuth, ps.ranges, 0.5)
+                    break
+        return nq, ref, rmap, gmap
+
+    def _unfold_preview(self, fname, radius, thresh, nyq_override, max_pos, max_neg, wind, az_rays=0, shear_aware=False, protect_km=None):
+        """Mark the gates unfolding would change on the current sweep; returns their number (None = cannot run)."""
+        from edit.unfold import unfold_field
+        vol, si = self.volume, self.sweep_index.get()
+        if vol is None or not (0 <= si < len(vol.sweeps)):
+            return None
+        sw = vol.sweeps[si]
+        if fname not in sw.fields or getattr(sw, "scan_type", "ppi") == "rhi":
+            return None
+        nq, ref, rmap, gmap = self._unfold_sweep_args(vol, si, fname, fname, nyq_override, False, wind)
+        if not nq:
+            return None
+        new, n = unfold_field(sw.fields[fname], nq, radius, thresh, ref, rmap, gmap, max_pos_folds=max_pos, max_neg_folds=max_neg,
+                              az_rays=az_rays, shear_aware=shear_aware, protect=self._unfold_protect(vol, si, protect_km))
+        o = np.ma.filled(sw.fields[fname], np.nan).astype("float32")
+        w = np.ma.filled(new, np.nan).astype("float32")
+        diff = np.isfinite(o) & np.isfinite(w) & (np.abs(o - w) > 1e-3)
+        self._show_gate_preview(sw, fname, diff)
+        return int(diff.sum())
+
+    def _do_unfold(self, fname, radius, thresh, nyq_override, use_ref, all_sweeps, dst, max_pos=0, max_neg=0, wind=None,
+                   az_rays=0, shear_aware=False, protect_km=None):
+        from edit.unfold import unfold_field
         from edit.native import status as _native_status
         vol = self.volume
         if vol is None:
@@ -5260,29 +7100,13 @@ class GURTVispy(tk.Tk):
             sw = vol.sweeps[si]
             if fname not in sw.fields or getattr(sw, "scan_type", "ppi") == "rhi":
                 continue
-            nq = nyq_override
-            if nq is None:
-                for ip in (getattr(sw, "instrument_parameters", None), getattr(vol, "instrument_parameters", None)):
-                    try:
-                        d = np.asarray(ip["nyquist_velocity"]["data"], dtype=float)
-                        d = d[np.isfinite(d) & (d > 0)]
-                        if d.size:
-                            nq = float(np.median(d)); break
-                    except (KeyError, TypeError, IndexError):
-                        pass
+            nq, ref, rmap, gmap = self._unfold_sweep_args(vol, si, fname, target, nyq_override, use_ref, wind)
             if not nq:
                 missing_nyq += 1
                 continue
-            ref = rmap = gmap = None
-            if use_ref:
-                for pj in range(si - 1, -1, -1):
-                    ps = vol.sweeps[pj]
-                    if (fname in ps.fields and getattr(ps, "scan_type", "ppi") != "rhi"
-                            and abs(float(ps.fixed_angle) - float(sw.fixed_angle)) < 10.0):
-                        ref = ps.fields[target] if target in ps.fields else ps.fields[fname]
-                        rmap, gmap = match_reference(sw.azimuth, sw.ranges, ps.azimuth, ps.ranges, 0.5)
-                        break
-            new, n = unfold_field(sw.fields[fname], nq, radius, thresh, ref, rmap, gmap)
+            new, n = unfold_field(sw.fields[fname], nq, radius, thresh, ref, rmap, gmap,
+                                  max_pos_folds=max_pos, max_neg_folds=max_neg, az_rays=az_rays, shear_aware=shear_aware,
+                                  protect=self._unfold_protect(vol, si, protect_km))
             old = sw.fields.get(target)
             snaps.append({"sweep_index": si, "fields": ({target: old.copy()} if old is not None else {})})
             sw.fields[target] = new
@@ -5304,10 +7128,21 @@ class GURTVispy(tk.Tk):
             self._invalidate_render_cache(sweep_index=si, field_name=target)
         self._schedule_refresh()
         self.cursor_var.set(f"Unfold [{_native_status()}]: changed {changed} gate(s) in {done} sweep(s)")
+        self._log_edit("unfold", fname, gates=changed, sweeps=done, radius=int(radius), thresh=float(thresh),
+                       max_pos_folds=int(max_pos), max_neg_folds=int(max_neg), az_rays=int(az_rays),
+                       shear_aware=bool(shear_aware), protect_km=protect_km,
+                       reference=("wind" if wind else ("previous_sweep" if use_ref else "none")))
         if all_sweeps:
-            self._recipe_add({"op": "unfold", "field": fname, "radius": int(radius), "thresh": float(thresh),
-                              "nyquist": nyq_override, "reference": "previous_sweep" if use_ref else "none",
-                              "out": dst or None})
+            st = {"op": "unfold", "field": fname, "radius": int(radius), "thresh": float(thresh),
+                  "nyquist": nyq_override, "reference": "wind" if wind else ("previous_sweep" if use_ref else "none"),
+                  "max_pos_folds": int(max_pos), "max_neg_folds": int(max_neg), "out": dst or None}
+            if az_rays:
+                st["az_rays"], st["shear_aware"] = int(az_rays), bool(shear_aware)
+            if protect_km is not None:
+                self.cursor_var.set(self.cursor_var.get() + "  " + "(protection of tracked vortices is not recorded in the recipe; use protect_track with a detections CSV)")
+            if wind:
+                st["wind_dir"], st["wind_speed"] = float(wind[0]), float(wind[1])
+            self._recipe_add(st)
 
     # ── Deglitch, whole sweep(s) (DREADER deglitch; recorded into the recipe) ─────
 
@@ -5398,7 +7233,10 @@ class GURTVispy(tk.Tk):
                                    "res": res.get(), "dt": dtv.get(), "sm": smv.get(), "fold": fold.get(), "fglob": fglob.get(), "foff": foff.get(),
                                    **{k: vals[k].get() for k in vals}}
             messagebox.showinfo("tormodel", "\n".join(done), parent=win)
-            win.destroy()
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
 
         ttk.Separator(win).grid(row=13, column=0, columnspan=3, sticky="ew", padx=10, pady=4)
         tk.Label(win, text="Folder of radar files (folder run):", bg=DLG_BG, fg=DLG_FG).grid(row=14, column=0, sticky="w", **pad)
@@ -5468,7 +7306,7 @@ class GURTVispy(tk.Tk):
         names = list(self.volume.field_names)
         fi = self._active_panel.current_field_info() if getattr(self, "_active_panel", None) else None
         win = tk.Toplevel(self)
-        win.title("Deglitch (DREADER)")
+        win.title("GURT-edit — Deglitch (DREADER)")
         win.configure(bg=DLG_BG)
         win.resizable(False, False)
         win.transient(self)
@@ -5492,7 +7330,7 @@ class GURTVispy(tk.Tk):
             tk.Checkbutton(win, text=txt, variable=var, bg=DLG_BG, fg=DLG_FG, activebackground=DLG_BG,
                            selectcolor=DLG_ENTRY).grid(row=r, column=0, columnspan=2, sticky="w", **pad)
         gmeth = tk.StringVar(value="median")
-        for r, (lab, k) in enumerate([("Gap-fill neighbours:", "nn"), ("Gap-fill passes:", "np")], 7):
+        for r, (lab, k) in enumerate([("Gap-fill neighbors:", "nn"), ("Gap-fill passes:", "np")], 7):
             tk.Label(win, text=lab, bg=DLG_BG, fg=DLG_FG).grid(row=r, column=0, sticky="w", **pad)
             tk.Entry(win, textvariable=v[k], width=8, bg=DLG_ENTRY).grid(row=r, column=1, sticky="w", **pad)
         tk.Label(win, text="Gap-fill method:", bg=DLG_BG, fg=DLG_FG).grid(row=9, column=0, sticky="w", **pad)
@@ -5566,7 +7404,501 @@ class GURTVispy(tk.Tk):
         if all_sweeps:
             self._recipe_add({k: val for k, val in step.items()})
 
-    # ── Despeckle (DREADER despeck_parm) ──────────────────────────────────────
+
+    def _log_edit(self, kind, field, **info):
+        """Append an entry to the session edit log. Whole-sweep tools are also in the recipe; brush and boundary edits
+        are location-specific, so this log is the only record of them (it is not replayable on other files)."""
+        import time
+        try:
+            e = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind, "field": field,
+                 "sweep": int(self.sweep_index.get()) if self.volume is not None else None}
+            e.update(info)
+            self._edit_log.append(e)
+            return e
+        except Exception:
+            return None
+
+    def _edit_log_text(self):
+        if not self._edit_log:
+            return "(no edits yet)"
+        lines = []
+        for i, e in enumerate(self._edit_log, 1):
+            extra = ", ".join(f"{k}={v}" for k, v in e.items() if k not in ("time", "kind", "field", "sweep", "polygon_km"))
+            if e.get("polygon_km"):
+                extra += f", polygon of {len(e['polygon_km'])} points"
+            lines.append(f"{i}. {e['time'][11:]}  {e['kind']}  {e['field']}  sweep {e['sweep']}  {extra}")
+        return "\n".join(lines)
+
+    def _edit_log_show(self):
+        messagebox.showinfo("Edit log", self._edit_log_text())
+
+    def _edit_log_clear(self):
+        self._edit_log.clear()
+        self.cursor_var.set("Edit log cleared")
+
+    def _edit_log_save(self):
+        import json
+        if not self._edit_log:
+            messagebox.showinfo("Save edit log", "No edits recorded yet.")
+            return
+        path = filedialog.asksaveasfilename(title="Save edit log", defaultextension=".json",
+                                            filetypes=[("GURT edit log", "*.json")], initialfile="gurt_edit_log.json")
+        if not path:
+            return
+        src = getattr(getattr(self, "volume", None), "source_path", None) or getattr(self, "current_file", None)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"gurt_edit_log": 1, "file": str(src) if src else None, "entries": self._edit_log}, f, indent=2)
+                f.write("\n")
+        except Exception as e:
+            messagebox.showerror("Save edit log", str(e))
+            return
+        messagebox.showinfo("Save edit log", f"Saved {len(self._edit_log)} edit(s) to:\n{path}\n\n"
+                            "Whole-sweep steps are also in the recipe (Recipe > Save recipe). Brush and boundary "
+                            "edits depend on gate positions, so this log records them but cannot replay them on other files.")
+
+    # ── Auxiliary tools (remove ring / surface / storm motion / aircraft motion, GateFilter mask) ──────
+
+    def _active_polygon(self):
+        """The boundary polygon (list of (x_km, y_km)) on the active panel, or None."""
+        try:
+            pts = list(self._active_panel.ppi._boundary_points)
+        except Exception:
+            return None
+        return pts if len(pts) >= 3 else None
+
+    def _solo_edit_dialog(self):
+        import solo_edit as se
+        import gurt_recipe as gr
+        if self.volume is None:
+            messagebox.showwarning("Auxiliary tools", "No radar data loaded.")
+            return
+        names = list(self.volume.field_names)
+        fi = self._active_panel.current_field_info() if getattr(self, "_active_panel", None) else None
+        win = tk.Toplevel(self)
+        win.title("GURT-edit — Auxiliary tools")
+        win.configure(bg=DLG_BG)
+        win.resizable(False, False)
+        win.transient(self)
+        pad = dict(padx=10, pady=3)
+        labels = {k: v[0] for k, v in se.OPS.items()}
+        by_label = {v: k for k, v in labels.items()}
+        opvar = tk.StringVar(value=labels["remove_ring"])
+        fld = tk.StringVar(value=fi[0] if fi else names[0])
+        tk.Label(win, text="Edit:", bg=DLG_BG, fg=DLG_FG).grid(row=0, column=0, sticky="w", **pad)
+        ttk.Combobox(win, textvariable=opvar, values=list(labels.values()), state="readonly", width=28).grid(row=0, column=1, **pad)
+        tk.Label(win, text="Field to edit:", bg=DLG_BG, fg=DLG_FG).grid(row=1, column=0, sticky="w", **pad)
+        ttk.Combobox(win, textvariable=fld, values=names, state="readonly", width=28).grid(row=1, column=1, **pad)
+        pf = tk.Frame(win, bg=DLG_BG)
+        pf.grid(row=2, column=0, columnspan=2, sticky="w")
+        vs = {}
+        hints = {
+            "remove_ring": "Deletes every gate in the range band (a noisy ring, near-range clutter).",
+            "remove_surface": "Airborne radars: deletes gates from where the beam reaches the ground outward. Needs the platform "
+                              "height above ground; does nothing for a ground-based radar.",
+            "remove_storm_motion": "Subtracts the radial part of a uniform storm motion from the velocity (+ = away from the radar).",
+            "remove_aircraft_motion": "Adds the aircraft velocity (mod 2 x Nyquist) to the velocity and refolds.",
+            "remove_platform_motion": "Moving radar with earth-relative azimuth: adds the platform velocity along each beam, ray by ray, "
+                                      "and refolds. Source 'file' uses the DORADE navigation block, 'constant' a speed and course, "
+                                      "'csv' a navigation file, 'clutter' estimates it from the near-range ground echo.",
+            "gatefilter": "Deletes gates of the edited field wherever the filter field meets the condition.",
+        }
+        hint = tk.StringVar()
+
+        def op_key():
+            return by_label[opvar.get()]
+
+        def build(*_):
+            for w in pf.winfo_children():
+                w.destroy()
+            vs.clear()
+            key = op_key()
+            for r, (k, lab, dflt, kind) in enumerate(se.OPS[key][1]):
+                tk.Label(pf, text=lab, bg=DLG_BG, fg=DLG_FG).grid(row=r, column=0, sticky="w", **pad)
+                if k == "by":
+                    vs[k] = tk.StringVar(value=names[0])
+                    ttk.Combobox(pf, textvariable=vs[k], values=names, state="readonly", width=12).grid(row=r, column=1, sticky="w", **pad)
+                elif k == "condition":
+                    vs[k] = tk.StringVar(value=dflt)
+                    ttk.Combobox(pf, textvariable=vs[k], values=list(gr.GATE_CONDITIONS), state="readonly", width=12).grid(row=r, column=1, sticky="w", **pad)
+                else:
+                    vs[k] = tk.StringVar(value=dflt)
+                    tk.Entry(pf, textvariable=vs[k], width=14, bg=DLG_ENTRY).grid(row=r, column=1, sticky="w", **pad)
+                vs[k].trace_add("write", changed)
+            hint.set(hints[key])
+            info.set("")
+
+        scope = tk.StringVar(value="Current sweep")
+        tk.Label(win, text="Apply to:", bg=DLG_BG, fg=DLG_FG).grid(row=3, column=0, sticky="w", **pad)
+        ttk.Combobox(win, textvariable=scope, values=["Current sweep", "All sweeps"], state="readonly", width=14).grid(row=3, column=1, sticky="w", **pad)
+        dst = tk.StringVar(value="")
+        tk.Label(win, text="Output field (blank = edit in place):", bg=DLG_BG, fg=DLG_FG).grid(row=4, column=0, sticky="w", **pad)
+        tk.Entry(win, textvariable=dst, width=16, bg=DLG_ENTRY).grid(row=4, column=1, sticky="w", **pad)
+        inb = SafeIntVar(value=0)
+        tk.Checkbutton(win, text="Only inside the boundary drawn on the active panel (boundary tool)", variable=inb, bg=DLG_BG,
+                       fg=DLG_FG, selectcolor="#333", activebackground=DLG_BG).grid(row=5, column=0, columnspan=2, sticky="w", **pad)
+        live = SafeIntVar(value=0)
+        tk.Checkbutton(win, text="Live preview (redo on every change)", variable=live, bg=DLG_BG, fg=DLG_FG,
+                       selectcolor="#333", activebackground=DLG_BG).grid(row=6, column=0, columnspan=2, sticky="w", **pad)
+        info = tk.StringVar(value="")
+        tk.Label(win, textvariable=info, bg=DLG_BG, fg=DLG_FG, font=("TkDefaultFont", 8, "bold"), justify="left",
+                 wraplength=380).grid(row=7, column=0, columnspan=2, padx=10, pady=(4, 0), sticky="w")
+        tk.Label(win, textvariable=hint, bg=DLG_BG, fg=DLG_HINT2, font=("TkDefaultFont", 8), justify="left",
+                 wraplength=380).grid(row=8, column=0, columnspan=2, padx=10, pady=(2, 4), sticky="w")
+
+        def gather():
+            key = op_key()
+            try:
+                p = se.parse_params(key, {k: v.get() for k, v in vs.items()})
+            except ValueError as e:
+                info.set(str(e))
+                return None
+            poly = None
+            if inb.get():
+                poly = self._active_polygon()
+                if poly is None:
+                    info.set("Draw a boundary (at least 3 points) on the active panel first, or untick the box.")
+                    return None
+            return key, p, poly
+
+        def preview(*_):
+            g = gather()
+            if g is None:
+                return
+            key, p, poly = g
+            si = self.sweep_index.get()
+            sw = self.volume.sweeps[si]
+            if fld.get() not in sw.fields or getattr(sw, "scan_type", "ppi") == "rhi":
+                info.set(f"Field {fld.get()} is not in this PPI sweep.")
+                self._despeckle_clear_preview()
+                return
+            try:
+                new, n = se.compute(self.volume, sw, fld.get(), key, p, se.region_mask(sw, poly))
+            except Exception as e:
+                info.set(str(e))
+                return
+            if key in se.DELETING:
+                self._show_gate_preview(sw, fld.get(), se.removed_mask(sw.fields[fld.get()], new))
+                info.set(f"Would remove {n} gate(s) on this sweep (marked red).")
+            else:
+                self._despeckle_clear_preview()
+                extra = se.LAST_INFO.pop("text", "")
+                info.set(f"Would change {n} gate(s) on this sweep; mean shift {se.mean_shift(sw.fields[fld.get()], new):+.2f} m/s "
+                         "(values change, nothing is deleted, so there is nothing to mark)." + (("\n" + extra) if extra else ""))
+
+        job = {"id": None}
+
+        def changed(*_):
+            if live.get():
+                if job["id"] is not None:
+                    win.after_cancel(job["id"])
+                job["id"] = win.after(300, preview)
+
+        for v in (fld, inb, scope):
+            v.trace_add("write", changed)
+        live.trace_add("write", lambda *_: (preview() if live.get() else None))
+        opvar.trace_add("write", build)
+
+        def close():
+            self._despeckle_clear_preview()
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        def apply():
+            g = gather()
+            if g is None:
+                return
+            key, p, poly = g
+            self._apply_solo_edit(key, fld.get(), p, scope.get() == "All sweeps", dst.get().strip(), poly)
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        bf = tk.Frame(win, bg=DLG_BG)
+        bf.grid(row=9, column=0, columnspan=2, pady=8)
+        tk.Button(bf, text="Preview", command=preview, bg=DLG_BG, padx=10).pack(side="left", padx=4)
+        tk.Button(bf, text="Clear preview", command=self._despeckle_clear_preview, bg=DLG_BG, padx=10).pack(side="left", padx=4)
+        tk.Button(bf, text="Apply", command=apply, bg=DLG_BG, padx=10).pack(side="left", padx=4)
+        tk.Button(bf, text="Close", command=close, bg=DLG_BG, padx=10).pack(side="left", padx=4)
+        build()
+
+    # ── Clutter mask: several conditions (AND / OR) on any fields, deleted from the chosen field(s) ──────
+
+    def _clutter_dialog(self):
+        from edit import clutter as cl
+        import gurt_recipe as gr
+        if self.volume is None:
+            messagebox.showwarning("Clutter mask", "No radar data loaded.")
+            return
+        names = list(self.volume.field_names)
+        win = tk.Toplevel(self)
+        win.title("GURT-edit — Clutter mask")
+        win.configure(bg=DLG_BG)
+        win.resizable(False, False)
+        win.transient(self)
+        pad = dict(padx=6, pady=2)
+        rows = []                                    # [{"by","cond","v1","v2","frame"}]
+        info = tk.StringVar(value="")
+        live = SafeIntVar(value=0)
+        job = {"id": None}
+        symbols = list(gr.GATE_CONDITIONS)
+        tk.Label(win, text="Delete a gate where", bg=DLG_BG, fg=DLG_FG).grid(row=0, column=0, sticky="w", padx=10, pady=(8, 0))
+        combine = tk.StringVar(value="and")
+        cf = tk.Frame(win, bg=DLG_BG)
+        cf.grid(row=0, column=1, sticky="w", pady=(8, 0))
+        for txt, val in (("ALL conditions hold (AND)", "and"), ("ANY condition holds (OR)", "or")):
+            tk.Radiobutton(cf, text=txt, variable=combine, value=val, bg=DLG_BG, fg=DLG_FG, selectcolor="#333",
+                           activebackground=DLG_BG).pack(side="left")
+        rf = tk.Frame(win, bg=DLG_BG)
+        rf.grid(row=1, column=0, columnspan=2, sticky="w", padx=6)
+
+        def add_row(by=None, sym=">=", v1="0", v2="0"):
+            fr = tk.Frame(rf, bg=DLG_BG)
+            fr.pack(anchor="w", pady=1)
+            r = {"by": tk.StringVar(value=by or names[0]), "cond": tk.StringVar(value=sym),
+                 "v1": tk.StringVar(value=str(v1)), "v2": tk.StringVar(value=str(v2)), "frame": fr}
+            ttk.Combobox(fr, textvariable=r["by"], values=names, state="readonly", width=9).pack(side="left", **pad)
+            ttk.Combobox(fr, textvariable=r["cond"], values=symbols, state="readonly", width=8).pack(side="left", **pad)
+            tk.Entry(fr, textvariable=r["v1"], width=8, bg=DLG_ENTRY).pack(side="left", **pad)
+            tk.Label(fr, text="to", bg=DLG_BG, fg=DLG_HINT2).pack(side="left")
+            tk.Entry(fr, textvariable=r["v2"], width=8, bg=DLG_ENTRY).pack(side="left", **pad)
+            tk.Button(fr, text="✕", width=2, bg=DLG_BG, command=lambda: drop_row(r)).pack(side="left", **pad)
+            rows.append(r)
+            for k in ("by", "cond", "v1", "v2"):
+                r[k].trace_add("write", changed)
+            changed()
+
+        def drop_row(r):
+            if len(rows) <= 1:
+                return
+            rows.remove(r)
+            r["frame"].destroy()
+            changed()
+
+        tk.Label(win, text="(second value is used only by between / outside)", bg=DLG_BG, fg=DLG_HINT2,
+                 font=("TkDefaultFont", 8)).grid(row=2, column=0, columnspan=2, sticky="w", padx=10)
+        tk.Label(win, text="Delete the matching gates from:", bg=DLG_BG, fg=DLG_FG).grid(row=3, column=0, sticky="w", padx=10, pady=(6, 0))
+        lb = tk.Listbox(win, selectmode="multiple", height=min(6, len(names)), exportselection=False, bg=DLG_ENTRY, width=20)
+        for n_ in names:
+            lb.insert("end", n_)
+        lb.grid(row=3, column=1, sticky="w", pady=(6, 0))
+        lb.bind("<<ListboxSelect>>", lambda e: changed())
+        scope = tk.StringVar(value="Current sweep")
+        tk.Label(win, text="Apply to:", bg=DLG_BG, fg=DLG_FG).grid(row=4, column=0, sticky="w", padx=10, pady=3)
+        ttk.Combobox(win, textvariable=scope, values=["Current sweep", "All sweeps"], state="readonly", width=14).grid(row=4, column=1, sticky="w")
+        inb = SafeIntVar(value=0)
+        tk.Checkbutton(win, text="Only inside the boundary drawn on the active panel", variable=inb, bg=DLG_BG, fg=DLG_FG,
+                       selectcolor="#333", activebackground=DLG_BG).grid(row=5, column=0, columnspan=2, sticky="w", padx=10)
+        tk.Checkbutton(win, text="Live preview (redo on every change)", variable=live, bg=DLG_BG, fg=DLG_FG,
+                       selectcolor="#333", activebackground=DLG_BG).grid(row=6, column=0, columnspan=2, sticky="w", padx=10)
+        tk.Label(win, textvariable=info, bg=DLG_BG, fg=DLG_FG, font=("TkDefaultFont", 8, "bold"), justify="left",
+                 wraplength=430).grid(row=7, column=0, columnspan=2, sticky="w", padx=10, pady=(4, 0))
+        tk.Label(win, text="A gate where a tested field has no data never matches, so a missing reflectivity does not delete a "
+                 "velocity gate. Deletes only the fields selected above; the test fields can be different ones.",
+                 bg=DLG_BG, fg=DLG_HINT2, font=("TkDefaultFont", 8), wraplength=430, justify="left").grid(
+                     row=8, column=0, columnspan=2, sticky="w", padx=10, pady=(2, 4))
+
+        def conditions():
+            out = []
+            for r in rows:
+                sym = r["cond"].get()
+                try:
+                    v1 = float(r["v1"].get()) if sym != "nan" else 0.0
+                    v2 = float(r["v2"].get()) if sym in ("between", "outside") else 0.0
+                except ValueError:
+                    raise ValueError("Values must be numbers")
+                out.append({"by": r["by"].get(), "condition": sym, "value": v1, "value2": v2})
+            return out
+
+        def targets():
+            return [names[i] for i in lb.curselection()]
+
+        def gather(need_targets=True):
+            try:
+                cs = conditions()
+            except ValueError as e:
+                info.set(str(e))
+                return None
+            tg = targets()
+            if need_targets and not tg:
+                info.set("Select at least one field to delete gates from.")
+                return None
+            poly = None
+            if inb.get():
+                poly = self._active_polygon()
+                if poly is None:
+                    info.set("Draw a boundary (at least 3 points) on the active panel first, or untick the box.")
+                    return None
+            return cs, tg, poly
+
+        def preview(*_):
+            g = gather(False)
+            if g is None:
+                return
+            cs, tg, poly = g
+            import solo_edit as se
+            sw = self.volume.sweeps[self.sweep_index.get()]
+            if getattr(sw, "scan_type", "ppi") == "rhi":
+                info.set("Preview is for PPI sweeps.")
+                return
+            try:
+                m = cl.clutter_mask(sw, cs, combine.get(), se.region_mask(sw, poly))
+            except ValueError as e:
+                info.set(str(e))
+                return
+            shown = [t for t in (tg or [cs[0]["by"]]) if t in sw.fields]
+            hit = np.zeros_like(m)
+            for t in shown:
+                hit |= m & np.isfinite(np.ma.filled(sw.fields[t], np.nan))
+            fn = shown[0] if shown else cs[0]["by"]
+            self._show_gate_preview(sw, fn, hit)
+            per = ", ".join(f"{t}: {int((m & np.isfinite(np.ma.filled(sw.fields[t], np.nan))).sum())}" for t in shown)
+            info.set(f"Would delete {int(hit.sum())} gate(s) on this sweep (marked red)" + (f"  [{per}]" if len(shown) > 1 else "") +
+                     ("" if tg else ". Select the fields to delete from."))
+
+        def changed(*_):
+            if live.get():
+                if job["id"] is not None:
+                    win.after_cancel(job["id"])
+                job["id"] = win.after(300, preview)
+
+        for v in (combine, inb, scope):
+            v.trace_add("write", changed)
+        live.trace_add("write", lambda *_: (preview() if live.get() else None))
+
+        def preset():
+            try:
+                cs, tg = cl.ground_clutter_preset(names)
+            except ValueError as e:
+                info.set(str(e))
+                return
+            for r in list(rows):
+                r["frame"].destroy()
+            rows.clear()
+            for c in cs:
+                add_row(c["by"], c["condition"], c["value"], c["value2"])
+            combine.set("and")
+            lb.selection_clear(0, "end")
+            for t in tg:
+                lb.selection_set(names.index(t))
+            info.set("Preset: velocity within +/-1 m/s AND reflectivity >= 35 dBZ (solo3's documented clutter recipe). Adjust to taste.")
+            changed()
+
+        def close():
+            self._despeckle_clear_preview()
+            win.destroy()
+
+        def apply():
+            g = gather(True)
+            if g is None:
+                return
+            cs, tg, poly = g
+            self._apply_clutter(cs, combine.get(), tg, scope.get() == "All sweeps", poly)
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        bf = tk.Frame(win, bg=DLG_BG)
+        bf.grid(row=9, column=0, columnspan=2, pady=8)
+        for txt, cmd in (("Add condition", lambda: add_row()), ("Ground-clutter preset", preset), ("Preview", preview),
+                         ("Clear preview", self._despeckle_clear_preview), ("Apply", apply), ("Close", close)):
+            tk.Button(bf, text=txt, command=cmd, bg=DLG_BG, padx=6).pack(side="left", padx=3)
+        add_row(names[0], "between", "-1", "1")
+
+    def _apply_clutter(self, conds, combine, targets, all_sweeps, polygon):
+        from edit import clutter as cl
+        import solo_edit as se
+        vol = self.volume
+        if vol is None:
+            return
+        cur = self.sweep_index.get()
+        idx = list(range(len(vol.sweeps))) if all_sweeps else [cur]
+        work = []
+        for si in idx:
+            sw = vol.sweeps[si]
+            if getattr(sw, "scan_type", "ppi") == "rhi":
+                continue
+            if not all(c["by"] in sw.fields for c in conds):
+                continue
+            try:
+                m = cl.clutter_mask(sw, conds, combine, se.region_mask(sw, polygon))
+            except ValueError as e:
+                messagebox.showwarning("Clutter mask", f"Sweep {si + 1}: {e}")
+                return
+            for t in targets:
+                if t in sw.fields:
+                    new, n = cl.apply_mask(sw.fields[t], m)
+                    work.append((si, t, new, n))
+        if not work:
+            messagebox.showinfo("Clutter mask", "No sweep has all the condition fields and a target field.")
+            return
+        snaps = {}
+        total = {}
+        for si, t, new, n in work:
+            sn = snaps.setdefault(si, {"sweep_index": si, "fields": {}})
+            sn["fields"][t] = vol.sweeps[si].fields[t].copy()
+            vol.sweeps[si].fields[t] = new.astype("float32")
+            total[t] = total.get(t, 0) + n
+        self._push_undo_batch(list(snaps.values()))
+        for si, t, _, _ in work:
+            self._invalidate_render_cache(sweep_index=si, field_name=t)
+        self._despeckle_clear_preview()
+        self._schedule_refresh()
+        self.cursor_var.set("Clutter mask: " + ", ".join(f"{t} {n} gate(s)" for t, n in total.items()))
+        self._log_edit("clutter_mask", ",".join(targets), combine=combine, conditions=conds,
+                       gates=sum(total.values()), sweeps=len(snaps),
+                       **({"polygon_km": [[round(float(x), 3), round(float(y), 3)] for x, y in polygon]} if polygon else {}))
+        if all_sweeps and polygon is None:
+            self._recipe_add({"op": "clutter_mask", "field": targets[0], "conditions": [dict(c) for c in conds],
+                              "combine": combine, "out": None, "also": list(targets[1:]) or None})
+
+    def _apply_solo_edit(self, key, fname, p, all_sweeps, dst, polygon):
+        import solo_edit as se
+        vol = self.volume
+        if vol is None:
+            return
+        cur = self.sweep_index.get()
+        idx = list(range(len(vol.sweeps))) if all_sweeps else [cur]
+        target = dst or fname
+        work = []
+        for si in idx:                                   # compute everything first: nothing changes if one sweep fails
+            sw = vol.sweeps[si]
+            if fname not in sw.fields or getattr(sw, "scan_type", "ppi") == "rhi":
+                continue
+            if key == "gatefilter" and p["by"] not in sw.fields:
+                continue
+            try:
+                new, n = se.compute(vol, sw, fname, key, p, se.region_mask(sw, polygon))
+            except Exception as e:
+                messagebox.showwarning("Auxiliary tools", f"Sweep {si + 1}: {e}")
+                return
+            work.append((si, sw, new, n))
+        if not work:
+            messagebox.showinfo("Auxiliary tools", f"No sweep to edit (needs field {fname}).")
+            return
+        snaps, total = [], 0
+        for si, sw, new, n in work:
+            old = sw.fields.get(target)
+            snaps.append({"sweep_index": si, "fields": ({target: old.copy()} if old is not None else {})})
+            sw.fields[target] = new.astype("float32")
+            total += n
+        if dst and dst not in vol.field_names:
+            vol.field_names.append(dst)
+            for panel in self.panels:
+                vals = list(panel.field_combo["values"])
+                if dst not in vals:
+                    vals.append(dst)
+                    panel.field_combo["values"] = vals
+        if not dst:
+            self._push_undo_batch(snaps)
+        for si, *_ in work:
+            self._invalidate_render_cache(sweep_index=si, field_name=target)
+        self._despeckle_clear_preview()
+        self._schedule_refresh()
+        self.cursor_var.set(f"{se.OPS[key][0]}: {total} gate(s) in {len(work)} sweep(s)")
+        self._log_edit(key, fname, params={k: v for k, v in p.items() if v is not None}, gates=total,
+                       sweeps=len(work), out=dst or None, **({"polygon_km": [[round(float(x), 3), round(float(y), 3)] for x, y in polygon]} if polygon else {}))
+        if all_sweeps and polygon is None:
+            self._recipe_add(se.recipe_step(key, fname, p, dst))
+
 
     def _despeckle_dialog(self):
         if self.volume is None:
@@ -5575,7 +7907,7 @@ class GURTVispy(tk.Tk):
         names = list(self.volume.field_names)
         fi = self._active_panel.current_field_info() if getattr(self, "_active_panel", None) else None
         win = tk.Toplevel(self)
-        win.title("Despeckle (DREADER)")
+        win.title("GURT-edit — Despeckle (DREADER)")
         win.configure(bg=DLG_BG)
         win.resizable(False, False)
         win.transient(self)            # not modal: keep zooming / panning while previewing
@@ -5621,11 +7953,11 @@ class GURTVispy(tk.Tk):
                 pct.set("")
                 return
             full = (2 * r + 1) ** 2 - 1
-            edge = (r + 1) * (2 * r + 1) - 1          # neighbours of a gate on a straight edge
+            edge = (r + 1) * (2 * r + 1) - 1          # neighbors of a gate on a straight edge
             if full <= 0:
                 pct.set("")
                 return
-            pct.set(f"Min {mg} of {full} neighbours = {100.0 * mg / full:.0f}%  "
+            pct.set(f"Min {mg} of {full} neighbors = {100.0 * mg / full:.0f}%  "
                     f"(a gate on a straight edge has about {edge} = {100.0 * edge / full:.0f}%; "
                     f"set the minimum below that or the edges erode)")
 
@@ -5666,7 +7998,10 @@ class GURTVispy(tk.Tk):
 
         def close():
             self._despeckle_clear_preview()
-            win.destroy()
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
 
         def ok():
             try:
@@ -5737,6 +8072,12 @@ class GURTVispy(tk.Tk):
         if od.dtype.kind == "f":
             old_good &= np.isfinite(od)           # NaN gates count as already missing
         gone = old_good & np.ma.getmaskarray(new)
+        self._show_gate_preview(sw, fname, gone)
+        return int(n), int(passes)
+
+    def _show_gate_preview(self, sw, fname, gone):
+        """Mark the gates in boolean mask *gone* (rays x gates of sweep *sw*) with red points on the panel(s) showing
+        *fname* (else the active panel). Shared by Despeckle, Unfold and the solo-style edits."""
         ri, gi = np.nonzero(gone)
         if ri.size:
             az = np.radians(np.asarray(sw.azimuth, dtype="float64")[ri])
@@ -5744,7 +8085,6 @@ class GURTVispy(tk.Tk):
             pts = np.column_stack([rk * np.sin(az), rk * np.cos(az)])
         else:
             pts = None
-        # only the panel(s) actually showing the previewed field get the marks
         show = []
         for panel in self.panels:
             try:
@@ -5761,7 +8101,6 @@ class GURTVispy(tk.Tk):
                 panel.ppi.set_preview_points(pts if panel in show else None)
             except Exception:
                 pass
-        return int(n), int(passes)
 
     def _despeckle_clear_preview(self):
         for panel in self.panels:
@@ -5805,12 +8144,13 @@ class GURTVispy(tk.Tk):
         self._schedule_refresh()
         from edit.native import status as _native_status
         self.cursor_var.set(f"Despeckle [{_native_status()}]: removed {removed} gate(s) in {done} sweep(s)")
+        self._log_edit("despeckle", fname, gates=removed, sweeps=done, radius=int(radius), min_good=int(min_good),
+                       max_pass=int(max_pass))
         if all_sweeps:
             self._recipe_add({"op": "despeckle", "field": fname, "radius": int(radius),
                               "min_good": int(min_good), "max_pass": int(max_pass),
                               "wrap": bool(wrap), "out": dst or None})
 
-    # ── Rotate Sweep ──────────────────────────────────────────────────────────
 
     def _rotate_sweep_dialog(self):
         if self.volume is None:
@@ -5819,47 +8159,157 @@ class GURTVispy(tk.Tk):
         si = self.sweep_index.get()
         if not (0 <= si < len(self.volume.sweeps)):
             return
+        import azimuth_dial as ad
 
         win = tk.Toplevel(self)
-        win.title("Rotate Sweep")
+        win.title("GURT-edit — Azimuth correction")
         win.resizable(False, False)
         win.grab_set()
         win.configure(bg=DLG_BG)
 
-        tk.Label(win, text="Rotate azimuth by (degrees):",
-                 bg=DLG_BG, fg=DLG_FG, padx=10, pady=6).pack()
-        tk.Label(win, text="Positive = clockwise. Applies to the current sweep only.",
-                 bg=DLG_BG, fg=DLG_HINT2, font=("TkDefaultFont", 8),
-                 padx=10).pack()
-        ent = tk.Entry(win, width=10, bg=DLG_ENTRY)
-        ent.insert(0, "0.0")
-        ent.pack(padx=10, pady=6)
+        tk.Label(win, text="Rotate azimuth by (degrees):", bg=DLG_BG, fg=DLG_FG, padx=10, pady=4).pack()
+        tk.Label(win, text="Drag the handle round the clock, use the mouse wheel or arrow keys (Shift = 0.1\u00b0),\n"
+                           "or type a value. Positive = clockwise; 359 is the same as -1.\n"
+                           "The radar updates as you move the dial; Keep accepts it, Cancel undoes it.",
+                 bg=DLG_BG, fg=DLG_HINT2, font=("TkDefaultFont", 8), padx=10, justify="center").pack()
+        var = tk.StringVar(value="0")
+        busy = {"on": False}
+        scope = tk.StringVar(value="Current sweep")
+        # Live preview: the sweeps are rotated as the dial moves; Rotate keeps it (as one undo step and a recipe
+        # step), Cancel / closing the window puts the original azimuths back.
+        orig = {k: np.asarray(sw.azimuth, dtype="float64").copy()
+                for k, sw in enumerate(self.volume.sweeps) if sw.azimuth is not None}
+        pend = {"id": None}
+
+        def _preview_now():
+            pend["id"] = None
+            try:
+                deg = float(var.get())
+            except ValueError:
+                return
+            targets = set(orig) if scope.get() == "All sweeps" else {si}
+            for k, a0 in orig.items():
+                self.volume.sweeps[k].azimuth = ((a0 + deg) % 360.0) if k in targets else a0.copy()
+            self._clear_render_cache()
+            for panel in self.panels:
+                panel.ppi._verts = None
+            self._schedule_refresh()
+
+        def preview(*_):
+            if pend["id"] is None:          # at most one redraw per ~40 ms while the dial is dragged
+                try:
+                    pend["id"] = win.after(40, _preview_now)
+                except Exception:
+                    pend["id"] = None
+
+        def restore():
+            if pend["id"] is not None:
+                try:
+                    win.after_cancel(pend["id"])
+                except Exception:
+                    pass
+                pend["id"] = None
+            for k, a0 in orig.items():
+                if k < len(self.volume.sweeps):
+                    self.volume.sweeps[k].azimuth = a0.copy()
+            self._clear_render_cache()
+            for panel in self.panels:
+                panel.ppi._verts = None
+            self._schedule_refresh()
+
+        def cancel(event=None):
+            restore()
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        win.protocol("WM_DELETE_WINDOW", cancel)
+        win.bind("<Escape>", cancel)
+
+        def from_dial(v):
+            busy["on"] = True
+            var.set(f"{v:g}")
+            busy["on"] = False
+
+        dial = ad.make_dial(win, size=240, value=0.0, command=from_dial, bg=DLG_BG, fg=DLG_FG)
+        dial.pack(padx=10, pady=(4, 2))
+        row = tk.Frame(win, bg=DLG_BG)
+        row.pack(pady=2)
+        tk.Label(row, text="Value:", bg=DLG_BG, fg=DLG_FG).pack(side="left")
+        ent = tk.Entry(row, textvariable=var, width=9, bg=DLG_ENTRY)
+        ent.pack(side="left", padx=4)
+        tk.Label(row, text="deg", bg=DLG_BG, fg=DLG_FG).pack(side="left")
+        sgn = tk.StringVar(value="")
+        tk.Label(win, textvariable=sgn, bg=DLG_BG, fg=DLG_HINT2, font=("TkDefaultFont", 8)).pack()
+
+        def from_entry(*_):
+            try:
+                v = float(var.get())
+            except ValueError:
+                return
+            if not busy["on"]:
+                dial.set(v)
+            sgn.set(f"same as {ad.signed(v):+g}\u00b0" if ad.wrap360(v) else "")
+            preview()
+        var.trace_add("write", from_entry)
+        scope.trace_add("write", preview)
+        sc = tk.Frame(win, bg=DLG_BG)
+        sc.pack(pady=(4, 2))
+        tk.Label(sc, text="Apply to:", bg=DLG_BG, fg=DLG_FG).pack(side="left")
+        ttk.Combobox(sc, textvariable=scope, values=["Current sweep", "All sweeps"], width=16, state="readonly").pack(side="left", padx=4)
         ent.focus_set()
         ent.select_range(0, "end")
 
         def ok(event=None):
             try:
-                deg = float(ent.get())
+                deg = float(var.get())
             except ValueError:
-                messagebox.showwarning("Rotate Sweep",
-                                       "Enter a numeric value.", parent=win)
+                messagebox.showwarning("Azimuth correction", "Enter a numeric value.", parent=win)
                 return
-            win.destroy()
-            self._do_rotate_sweep(si, deg)
+            allsw = scope.get() == "All sweeps"
+            restore()                       # undo the preview so the normal edit records the right undo step
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
+            if allsw:
+                self._do_rotate_all_sweeps(deg)
+            else:
+                self._do_rotate_sweep(si, deg)
 
         ent.bind("<Return>", ok)
         btns = tk.Frame(win, bg=DLG_BG)
-        btns.pack(pady=(0, 8))
-        tk.Button(btns, text="Rotate", command=ok, width=10,
+        btns.pack(pady=(4, 8))
+        tk.Button(btns, text="Keep", command=ok, width=10, bg=DLG_BG, fg=DLG_FG, relief="raised").pack(side="left", padx=4)
+        tk.Button(btns, text="Reset", command=lambda: (dial.set(0.0), var.set("0")), width=8,
                   bg=DLG_BG, fg=DLG_FG, relief="raised").pack(side="left", padx=4)
-        tk.Button(btns, text="Cancel", command=win.destroy, width=10,
-                  bg=DLG_BG, fg=DLG_FG, relief="raised").pack(side="left", padx=4)
+        tk.Button(btns, text="Cancel", command=cancel, width=10, bg=DLG_BG, fg=DLG_FG, relief="raised").pack(side="left", padx=4)
+
+    def _do_rotate_all_sweeps(self, deg):
+        """Rotate every sweep that has azimuths (one undo step; recorded in the recipe as header_value corr-azimuth)."""
+        if self.volume is None or wrap_zero(deg):
+            return
+        snaps = []
+        for k, sw in enumerate(self.volume.sweeps):
+            if sw.azimuth is None:
+                continue
+            snaps.append({"sweep_index": k, "fields": {}, "azimuth": np.asarray(sw.azimuth).copy()})
+            edit_geometry.rotate_sweep(sw, deg)
+        if not snaps:
+            return
+        self._push_undo_batch(snaps)
+        self._clear_render_cache()
+        for panel in self.panels:
+            panel.ppi._verts = None
+        self._schedule_refresh()
+        self.cursor_var.set(f"Azimuth rotated by {deg:g}\u00b0 in {len(snaps)} sweep(s)")
+        self._recipe_add({"op": "header_value", "name": "corr-azimuth", "value": float(deg)})
 
     def _do_rotate_sweep(self, si, deg):
         if self.volume is None or not (0 <= si < len(self.volume.sweeps)):
             return
         sw = self.volume.sweeps[si]
-        if sw.azimuth is None or deg == 0.0:
+        if sw.azimuth is None or wrap_zero(deg):
             return
         if self.sweep_index.get() == si:
             self._push_undo(extra={"azimuth": True})
@@ -5870,7 +8320,6 @@ class GURTVispy(tk.Tk):
             panel.ppi._verts = None
         self._schedule_refresh()
 
-    # ── Offset and Scale Product ─────────────────────────────────────────────
 
     def _offset_scale_dialog(self):
         if self.volume is None:
@@ -5878,7 +8327,7 @@ class GURTVispy(tk.Tk):
             return
 
         win = tk.Toplevel(self)
-        win.title("Offset and Scale Product")
+        win.title("GURT-edit — Offset and Scale Product")
         win.resizable(False, False)
         win.grab_set()
         win.configure(bg=DLG_BG)
@@ -5939,7 +8388,10 @@ class GURTVispy(tk.Tk):
                                        "Scale and offset must be numbers.", parent=win)
                 return
             scope = scope_var.get()
-            win.destroy()
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
             self._do_offset_scale(fname, scale, offset, scope)
 
         btns = tk.Frame(win, bg=DLG_BG)
@@ -5967,6 +8419,8 @@ class GURTVispy(tk.Tk):
                     "This cannot be undone with Ctrl+Z."):
                 return
             edit_scaling.offset_scale_volume(self.volume.sweeps, fname, scale, offset)
+            self._recipe_add({"op": "scale", "field": fname, "scale": float(scale), "offset": float(offset),
+                              "out": None})
 
         if scope == "sweep":
             self._invalidate_render_cache(sweep_index=si, field_name=fname)
@@ -5974,7 +8428,6 @@ class GURTVispy(tk.Tk):
             self._invalidate_render_cache(field_name=fname)
         self._schedule_refresh()
 
-    # ── Offset Elevations / Estimate Fixed Angle ─────────────────────────────
 
     def _offset_elevations_dialog(self):
         if self.volume is None:
@@ -5986,7 +8439,7 @@ class GURTVispy(tk.Tk):
         sw = self.volume.sweeps[si]
 
         win = tk.Toplevel(self)
-        win.title("Offset Elevations")
+        win.title("GURT-edit — Offset Elevations")
         win.resizable(False, False)
         win.grab_set()
         win.configure(bg=DLG_BG)
@@ -6016,7 +8469,10 @@ class GURTVispy(tk.Tk):
                 messagebox.showwarning("Offset Elevations",
                                        "Enter a numeric value.", parent=win)
                 return
-            win.destroy()
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
             self._do_offset_elevations(si, deg)
 
         def estimate_fixed():
@@ -6041,14 +8497,130 @@ class GURTVispy(tk.Tk):
                  bg=DLG_BG, fg=DLG_HINT2, font=("TkDefaultFont", 8), wraplength=320,
                  justify="left").grid(row=4, column=0, columnspan=2, sticky="w", padx=10)
 
+        # solo3 "header-value elevation-angle is <v> degrees" / "fixed-angle is <v> degrees"
+        set_fr = tk.LabelFrame(win, text="Set values (current sweep)", bg=DLG_BG, fg=DLG_FG)
+        set_fr.grid(row=5, column=0, columnspan=2, sticky="ew", padx=10, pady=(8, 2))
+        elev_now = np.asarray(sw.elevation, dtype="float64") if sw.elevation is not None else np.array([])
+        elev_now = elev_now[np.isfinite(elev_now)]
+        elev_var = tk.StringVar(value=f"{float(np.median(elev_now)):.3f}" if elev_now.size else "0.0")
+        fixed_var = tk.StringVar(value=f"{cur_fixed:.3f}")
+        tk.Label(set_fr, text="Elevation angle, every ray (°):", bg=DLG_BG, fg=DLG_FG
+                 ).grid(row=0, column=0, sticky="w", padx=6, pady=2)
+        tk.Entry(set_fr, textvariable=elev_var, width=10, bg=DLG_ENTRY).grid(row=0, column=1, padx=4)
+        tk.Label(set_fr, text="Fixed angle (°):", bg=DLG_BG, fg=DLG_FG
+                 ).grid(row=1, column=0, sticky="w", padx=6, pady=2)
+        tk.Entry(set_fr, textvariable=fixed_var, width=10, bg=DLG_ENTRY).grid(row=1, column=1, padx=4)
+
+        def _num(var, what):
+            try:
+                return float(var.get())
+            except ValueError:
+                messagebox.showwarning("Offset Elevations", f"{what} must be numeric.", parent=win)
+                return None
+
+        def set_elev():
+            v = _num(elev_var, "Elevation angle")
+            if v is None:
+                return
+            self._push_undo(extra={"elevation": True})
+            edit_geometry.set_elevations(self.volume.sweeps[si], v)
+            self._clear_render_cache()
+            self._schedule_refresh()
+
+        def set_fixed():
+            v = _num(fixed_var, "Fixed angle")
+            if v is None:
+                return
+            self._push_undo(extra={"fixed_angle": True})
+            edit_geometry.set_fixed_angle(self.volume.sweeps[si], v)
+            cur_fixed_lbl.set(f"Current fixed angle: {v:.3f}°")
+            self._invalidate_render_cache(sweep_index=si)
+            self._schedule_refresh()
+
+        tk.Button(set_fr, text="Set", width=6, command=set_elev).grid(row=0, column=2, padx=4)
+        tk.Button(set_fr, text="Set", width=6, command=set_fixed).grid(row=1, column=2, padx=4)
+        tk.Label(set_fr, text="Same as solo3 'header-value elevation-angle / fixed-angle is <v> degrees'.",
+                 bg=DLG_BG, fg=DLG_HINT2, font=("TkDefaultFont", 8), wraplength=320,
+                 justify="left").grid(row=2, column=0, columnspan=3, sticky="w", padx=6)
+
         btns = tk.Frame(win, bg=DLG_BG)
-        btns.grid(row=5, column=0, columnspan=2, pady=10)
+        btns.grid(row=6, column=0, columnspan=2, pady=10)
         tk.Button(btns, text="Apply Offset", command=apply_offset, width=12,
                   bg=DLG_BG, fg=DLG_FG, relief="raised").pack(side="left", padx=4)
         tk.Button(btns, text="Close", command=win.destroy, width=10,
                   bg=DLG_BG, fg=DLG_FG, relief="raised").pack(side="left", padx=4)
 
-    # ── GateFilter ────────────────────────────────────────────────────────────
+    # ── Edit Gate Spacing (solo3 header-value cell-spacing / range-to-first-cell) ──
+
+    def _gate_spacing_dialog(self):
+        if self.volume is None:
+            messagebox.showwarning("Edit Gate Spacing", "No radar data loaded.")
+            return
+        si = self.sweep_index.get()
+        if not (0 <= si < len(self.volume.sweeps)):
+            return
+        r0, dr = edit_geometry.current_gate_spacing(self.volume.sweeps[si])
+
+        win = tk.Toplevel(self)
+        win.title("GURT-edit — Edit Gate Spacing")
+        win.resizable(False, False)
+        win.transient(self)
+        win.grab_set()
+        win.configure(bg=DLG_BG)
+        pad = dict(padx=10, pady=4)
+        cur_lbl = tk.StringVar(value=f"Current: first gate {r0:.2f} m, spacing {dr:.3f} m, "
+                                     f"{len(self.volume.sweeps[si].ranges)} gates")
+        tk.Label(win, textvariable=cur_lbl, bg=DLG_BG, fg=DLG_HINT, font=("TkDefaultFont", 9)
+                 ).grid(row=0, column=0, columnspan=2, sticky="w", **pad)
+        tk.Label(win, text="Gate spacing (m):", bg=DLG_BG, fg=DLG_FG).grid(row=1, column=0, sticky="w", **pad)
+        dr_var = tk.StringVar(value=f"{dr:.3f}")
+        tk.Entry(win, textvariable=dr_var, width=12, bg=DLG_ENTRY).grid(row=1, column=1, sticky="w", **pad)
+        tk.Label(win, text="Range to first gate (m):", bg=DLG_BG, fg=DLG_FG).grid(row=2, column=0, sticky="w", **pad)
+        r0_var = tk.StringVar(value=f"{r0:.2f}")
+        tk.Entry(win, textvariable=r0_var, width=12, bg=DLG_ENTRY).grid(row=2, column=1, sticky="w", **pad)
+        scope = tk.StringVar(value="sweep")
+        sf = tk.Frame(win, bg=DLG_BG)
+        sf.grid(row=3, column=0, columnspan=2, sticky="w", padx=6)
+        for txt, val in (("Current sweep", "sweep"), ("All sweeps in this volume", "volume")):
+            tk.Radiobutton(sf, text=txt, variable=scope, value=val, bg=DLG_BG, fg=DLG_FG,
+                           activebackground=DLG_BG).pack(side="left", padx=4)
+        tk.Label(win, text="Relabels the gate ranges as first + i x spacing; the gate values are not\n"
+                           "resampled (solo3: header-value cell-spacing / range-to-first-cell is <v> meters).\n"
+                           "Ctrl+Z undoes the current-sweep change.",
+                 bg=DLG_BG, fg=DLG_HINT2, font=("TkDefaultFont", 8), justify="left"
+                 ).grid(row=4, column=0, columnspan=2, sticky="w", padx=10)
+
+        def apply():
+            try:
+                new_dr = float(dr_var.get())
+                new_r0 = float(r0_var.get())
+            except ValueError:
+                messagebox.showwarning("Edit Gate Spacing", "Enter numeric values.", parent=win)
+                return
+            if new_dr <= 0:
+                messagebox.showwarning("Edit Gate Spacing", "Gate spacing must be positive.", parent=win)
+                return
+            if scope.get() == "sweep":
+                self._push_undo(extra={"ranges": True})
+                sweeps = [self.volume.sweeps[si]]
+            else:
+                sweeps = self.volume.sweeps
+            for sw_ in sweeps:
+                edit_geometry.set_gate_spacing(sw_, first_gate_m=new_r0, spacing_m=new_dr)
+            self._clear_render_cache()
+            self._geometry_cache.clear()
+            for panel in self.panels:
+                panel.ppi._verts = None
+            self._schedule_refresh()
+            cur_lbl.set(f"Current: first gate {new_r0:.2f} m, spacing {new_dr:.3f} m, "
+                        f"{len(self.volume.sweeps[si].ranges)} gates")
+
+        btns = tk.Frame(win, bg=DLG_BG)
+        btns.grid(row=5, column=0, columnspan=2, pady=10)
+        tk.Button(btns, text="Apply", width=10, command=apply).pack(side="left", padx=4)
+        tk.Button(btns, text="Close", width=10, command=win.destroy).pack(side="left", padx=4)
+        win.bind("<Escape>", lambda e: win.destroy())
+
 
     def _open_gatefilter_dialog(self):
         if self.volume is None:
@@ -6092,9 +8664,10 @@ class GURTVispy(tk.Tk):
                 for tf in target_fields:
                     self._recipe_add({"op": "gatefilter", "field": tf, "by": filter_field,
                                       "condition": sym, "value": float(value), "value2": float(value2)})
+        self._log_edit("gatefilter", ",".join(target_fields), by=filter_field, condition=condition, value=float(value),
+                       value2=float(value2), gates=total, scope=scope)
         messagebox.showinfo("GateFilter", f"Masked {total} gate(s).")
 
-    # ── GateFilter Brush — Tk-state plumbing for brushes.py ─────────────────
     #
     # Kept here (not in brushes.py) so the brush math never has to touch
     # Tk variables or show its own dialogs — it just gets back plain
@@ -6176,7 +8749,6 @@ class GURTVispy(tk.Tk):
                             f"Fixed angle set to {new_fixed:.3f}° "
                             f"(median of valid elevation values).")
 
-    # ── Geolocation (fix missing/incorrect radar lat/lon/alt) ──────────────────
 
     def _set_location_dialog(self):
         if self.volume is None:
@@ -6185,7 +8757,7 @@ class GURTVispy(tk.Tk):
         vol = self.volume
 
         win = tk.Toplevel(self)
-        win.title("Set Radar Location")
+        win.title("GURT-edit — Set Radar Location")
         win.resizable(False, False)
         win.grab_set()
         win.configure(bg=DLG_BG)
@@ -6235,7 +8807,10 @@ class GURTVispy(tk.Tk):
                                        "Latitude, longitude, and altitude "
                                        "must be numbers.", parent=win)
                 return
-            win.destroy()
+            try:
+                win.destroy()
+            except Exception:      # window / app already closed
+                pass
             self._do_set_location(lat, lon, alt)
 
         btns = tk.Frame(win, bg=DLG_BG)
@@ -6258,8 +8833,6 @@ class GURTVispy(tk.Tk):
                             f"{lat:.6f}°, {lon:.6f}°, {alt:.1f} m.")
 
 
-    # ── CfRadial export stub (logic lives in main.py) ─────────────────────────
-
     def _open_cfrad_export(self, scope="sweep"):
         CfRadialExportDialog(self, initial_scope=scope)
 
@@ -6268,6 +8841,58 @@ class GURTVispy(tk.Tk):
         messagebox.showinfo("Export",
                             f"Export ({scope}) to:\n{out_dir}\n\n"
                             "(Implement _do_cfradial_export in main.py)")
+
+    def open_console(self):
+        """File > Command prompt…: GURT commands (the gurt_cli ones) or Python, inside the app."""
+        w = getattr(self, "_console_win", None)
+        try:
+            if w is not None and w.winfo_exists():
+                w.lift()
+                w.focus_force()
+                return
+        except Exception:
+            pass
+        try:
+            from console_window import ConsoleWindow
+            self._console_win = ConsoleWindow(self)
+        except Exception as e:
+            messagebox.showerror("Command prompt", f"Could not open the command prompt:\n{e}")
+
+    def open_color_settings(self):
+        ColorSettingsDialog(self)
+
+    def apply_appearance(self):
+        for panel in self.panels:
+            try:
+                panel.ppi.apply_colors()
+            except Exception:
+                pass
+        key = _cmap_style_key()
+        set_cmap_style(self.appearance)
+        if key != _cmap_style_key():                     # color scale changed: drop cached renders and redraw
+            self._render_cache.clear()
+            self._render_cache_order.clear()
+            for panel in self.panels:
+                panel._cb_key = None
+            try:
+                self.refresh_plot()
+            except Exception:
+                pass
+
+    def open_export_settings(self):
+        ExportSettingsDialog(self)
+
+    def export_now(self):
+        """Ctrl+E: write the formats ticked in Export Settings. Asks for settings first if none are usable."""
+        cfg = self._export_cfg
+        if not cfg.get("dir") or not (cfg["ar2v"] or cfg["cfradial"] or cfg["dorade"]):
+            ExportSettingsDialog(self)
+            return
+        self._do_export_formats(cfg)
+
+    def _do_export_formats(self, cfg):
+        """Replaced in main.py with the real implementation."""
+        messagebox.showinfo("Export", "(Implement _do_export_formats in main.py)")
 
     def _open_dorade_export(self, scope="sweep"):
         CfRadialExportDialog(self, initial_scope=scope, title="Export to DORADE",
@@ -6290,7 +8915,6 @@ class GURTVispy(tk.Tk):
                             f"Export ({scope}) to:\n{out_dir}\n\n"
                             "(Implement _do_nexrad_export in main.py)")
 
-    # ── Batch boundary edit (folder) stub (logic lives in main.py) ────────────
 
     def _open_batch_boundary_dialog(self):
         if not self._boundary_mode.get():
@@ -6330,7 +8954,6 @@ class GURTVispy(tk.Tk):
             f"Batch edit ({out_format}) to:\n{out_dir}\n\n"
             "(Implement _do_batch_boundary_edit in main.py)")
 
-    # ── Deglitch helpers ──────────────────────────────────────────────────────
 
     def _get_deglitch_nyquist(self):
         """Return the short Nyquist to use as the deglitch step (2 * short_nyq).
@@ -6376,7 +8999,6 @@ class GURTVispy(tk.Tk):
             return v
         return None
 
-    # ── Undo / brush stubs ────────────────────────────────────────────────────
 
     def _push_undo(self, field_names=(), extra=None):
         """Save current field data (and optionally azimuth/elevation/
@@ -6404,6 +9026,8 @@ class GURTVispy(tk.Tk):
                 snapshot["elevation"] = np.asarray(sw.elevation).copy()
             if "fixed_angle" in extra:
                 snapshot["fixed_angle"] = sw.fixed_angle
+            if "ranges" in extra and sw.ranges is not None:
+                snapshot["ranges"] = np.asarray(sw.ranges).copy()
         self._undo_stack.append(snapshot)
         if len(self._undo_stack) > self._undo_stack_max:
             self._undo_stack.pop(0)
@@ -6458,7 +9082,7 @@ class GURTVispy(tk.Tk):
     def _record_brush_touch(self, fname, ray_idx, gate_idx):
         """Accumulate the exact gate indices touched by the in-progress
         brush stroke onto the most recent undo snapshot. This lets
-        undo/redo recolour precisely those gates afterward instead of
+        undo/redo recolor precisely those gates afterward instead of
         diffing (or rebuilding) the whole field — mirrors the same
         ai_arr/gi_arr bookkeeping brushes.apply_brush already does for
         its own live painting."""
@@ -6481,13 +9105,13 @@ class GURTVispy(tk.Tk):
 
         If the snapshot carries recorded "touched" gate indices (set by
         `_record_brush_touch` while a brush stroke was applied), only
-        those exact gates are recoloured via `patch_gate_colors` — no
+        those exact gates are recolored via `patch_gate_colors` — no
         mesh rebuild, no whole-array diffing. Edits that don't know their
         own footprint in advance (Duplicate Field, Estimate Fixed Angle,
         Rotate Sweep, etc.) fall back to the previous full-refresh
-        behaviour, which is unchanged for those. Azimuth/elevation
+        behavior, which is unchanged for those. Azimuth/elevation
         changes always need a full geometry rebuild, since those move
-        vertex positions, not just colour.
+        vertex positions, not just color.
         """
         if self.volume is None:
             return None
@@ -6535,11 +9159,16 @@ class GURTVispy(tk.Tk):
         if "fixed_angle" in snapshot:
             inverse["fixed_angle"] = sw.fixed_angle
             sw.fixed_angle = snapshot["fixed_angle"]
+        if "ranges" in snapshot:
+            inverse["ranges"] = np.asarray(sw.ranges).copy()
+            sw.ranges = snapshot["ranges"]
+            geometry_changed = True
+            self._clear_render_cache()
 
         if si == self.sweep_index.get():
             if geometry_changed:
                 # Azimuth/elevation changed -> geometry must be rebuilt,
-                # not just recoloured.
+                # not just recolored.
                 self._geometry_cache.clear()
                 for panel in self.panels:
                     panel.ppi._verts = None
@@ -6552,11 +9181,11 @@ class GURTVispy(tk.Tk):
         return inverse
 
     def _patch_changed_fields(self, changed_fields):
-        """Recolour only the gates touched by an undo/redo on every panel
+        """Recolor only the gates touched by an undo/redo on every panel
         currently displaying one of the affected fields, without rebuilding
         geometry — mirrors the brush fast-path in brushes.apply_brush.
 
-        The GPU-side colour buffers are updated synchronously here (cheap),
+        The GPU-side color buffers are updated synchronously here (cheap),
         but the actual on-screen repaint is deferred via
         `_schedule_patch_flush` rather than fired immediately. Ctrl+Z/Ctrl+Y
         auto-repeat when held down, so a single keypress-and-hold can call
@@ -6573,7 +9202,7 @@ class GURTVispy(tk.Tk):
                 for fn, ray_idx, gate_idx, new_arr in changed_fields:
                     if fn != pf_name:
                         continue
-                    cmap = resolve_cmap(cmap_name)
+                    cmap = _field_cmap(pf_name, cmap_name)
                     # patch_vals must be flat, one value per (ray, gate)
                     # pair in ray_idx/gate_idx — NOT the full 2-D field.
                     patch_vals = np.ma.filled(
@@ -6584,7 +9213,7 @@ class GURTVispy(tk.Tk):
                         cmap, vmin, vmax, draw=False)
                     self._schedule_patch_flush(panel)
         except Exception:
-            # Fall back to a full refresh rather than leaving stale colours.
+            # Fall back to a full refresh rather than leaving stale colors.
             self._schedule_refresh()
 
     def _schedule_patch_flush(self, panel):
@@ -6607,7 +9236,6 @@ class GURTVispy(tk.Tk):
             except Exception:
                 pass
 
-    # ── Save image ────────────────────────────────────────────────────────────
 
     def save_image(self):
         path = filedialog.asksaveasfilename(

@@ -58,15 +58,15 @@ check("file keeps its other columns and layout", len(new.splitlines()) == len(te
       all(a.split()[:12] == b.split()[:12] for a, b in zip(new.splitlines(), text.splitlines()) if a[:4].isdigit()))
 check("exponents stay inside their bounds", all(0.2 <= c <= 3.0 for c in mc))
 
-# smoothness: one scan with wildly wrong data should be pulled toward its neighbours
+# smoothness: one scan with wildly wrong data should be pulled toward its neighbors
 bad = dict(sweeps); bad["f4"] = make_sweep(xs[4], ys[4], +0.9)
 new_s, _ = VF.fit_params_text(text, dets, lambda d: (bad[d["file"]], RLAT, RLON), RLAT, RLON, strength=30.0)
 new_0, _ = VF.fit_params_text(text, dets, lambda d: (bad[d["file"]], RLAT, RLON), RLAT, RLON, strength=0.0)
 v = lambda s: float([ln for ln in s.splitlines() if len(ln.split()) >= 15 and ln[:4].isdigit()][4].split()[12])
-check("time coupling holds a bad scan near its neighbours", abs(v(new_s) - true_mr[4]) < abs(v(new_0) - true_mr[4]) - 3.0, (v(new_s), v(new_0)))
+check("time coupling holds a bad scan near its neighbors", abs(v(new_s) - true_mr[4]) < abs(v(new_0) - true_mr[4]) - 3.0, (v(new_s), v(new_0)))
 
 # a scan without data (no sweep) follows the smoothness term only
 miss = lambda d: None if d["file"] == "f5" else (sweeps[d["file"]], RLAT, RLON)
 new_m, info_m = VF.fit_params_text(text, dets, miss, RLAT, RLON)
-check("missing scan is filled in from its neighbours", info_m["n_fit"] == K - 1 and abs(v(new_m) - true_mr[4]) < 4.0)
+check("missing scan is filled in from its neighbors", info_m["n_fit"] == K - 1 and abs(v(new_m) - true_mr[4]) < 4.0)
 print("ALL PASSED" if not fails else f"{fails} FAILED"); sys.exit(1 if fails else 0)

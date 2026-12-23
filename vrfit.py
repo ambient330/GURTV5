@@ -6,12 +6,12 @@
 # file LICENSE for details.
 """Variational fit of the tormodel radial-wind profile to the observed Doppler velocities.
 
-tormodel's wind at distance r from the vortex centre (bearing phi from the centre) is
+tormodel's wind at distance r from the vortex center (bearing phi from the center) is
     Vt = maxtan * (r/R)^coretan | decaytan,   Vr = maxrad * (r/R)^corerad | decayrad   (core | outside R),
     V  = (-Vt cos phi + Vr sin phi,  Vt sin phi + Vr cos phi)      east / north, Vr > 0 outward.
 GURT's tracker supplies the position, R and maxtan of every observation, and the tangential profile stays as
 tracked; this module finds the three radial parameters (maxrad, corerad, decayrad) of every observation that
-minimise one cost function over the whole track:
+minimize one cost function over the whole track:
 
     J = sum_k sum_gates ((Vobs - Vmodel_k) / sigma)^2                    data: Doppler velocity near vortex k
       + strength * sum_k sum_j ((p_kj - p_(k-1)j) / step_j)^2            smoothness: a scan to scan change
@@ -19,7 +19,7 @@ minimise one cost function over the whole track:
 
 with p = (maxrad / maxtan, corerad, decayrad). The model Doppler velocity is the beam component of V (times
 cos elevation) plus a uniform background wind (u, v) fitted per observation by linear least squares, so the
-environmental flow and the vortex translation are not mistaken for radial inflow. The minimisation is a
+environmental flow and the vortex translation are not mistaken for radial inflow. The minimization is a
 Levenberg-Marquardt iteration on all observations at once (the normal equations are block tri-diagonal and are
 solved densely: a few hundred observations take well under a second). NumPy only."""
 import math
@@ -31,11 +31,10 @@ LO = np.array([-1.5, 0.2, -3.0])
 HI = np.array([1.5, 3.0, -0.05])
 
 
-# ------------------------------------------------------------------------------------------- gates near a vortex
 def gather_samples(sweep, field, xc, yc, radius, shift=(0.0, 0.0), rho_min=1200.0, rho_fac=3.0, nmax=700):
-    """Velocity gates within max(rho_min, rho_fac * radius) metres of the vortex centre.
+    """Velocity gates within max(rho_min, rho_fac * radius) meters of the vortex center.
 
-    (xc, yc): the centre in the model's frame (m east / north of the model radar); shift: where this sweep's radar
+    (xc, yc): the center in the model's frame (m east / north of the model radar); shift: where this sweep's radar
     is in that frame (non-zero for a moving radar). Returns a dict of arrays (x, y in the model frame, sinaz,
     cosaz, cosel of the beam, vel) or None when fewer than 12 gates are usable."""
     az = np.radians(np.asarray(sweep.azimuth, float))
@@ -43,7 +42,7 @@ def gather_samples(sweep, field, xc, yc, radius, shift=(0.0, 0.0), rho_min=1200.
     el = np.radians(np.asarray(getattr(sweep, "elevation", np.zeros(len(az))), float))
     v = np.ma.filled(np.ma.asarray(sweep.fields[field], float), np.nan)
     rho = max(float(rho_min), float(rho_fac) * float(radius))
-    cx, cy = xc - shift[0], yc - shift[1]                  # centre in the sweep radar's frame
+    cx, cy = xc - shift[0], yc - shift[1]                  # center in the sweep radar's frame
     rc = math.hypot(cx, cy)
     if rc < 1.0:
         return None
@@ -70,7 +69,6 @@ def gather_samples(sweep, field, xc, yc, radius, shift=(0.0, 0.0), rho_min=1200.
     return {"x": f(px) + shift[0], "y": f(py) + shift[1], "sinaz": f(sa), "cosaz": f(ca), "cosel": f(ce), "vel": f(vv)}
 
 
-# ------------------------------------------------------------------------------------------------ the forward model
 def model_doppler(S, xc, yc, radius, maxtan, coretan, decaytan, maxrad, corerad, decayrad):
     """Doppler velocity (m/s, away from the radar positive) of the tormodel vortex at the sample gates."""
     dx, dy = S["x"] - xc, S["y"] - yc
@@ -79,14 +77,14 @@ def model_doppler(S, xc, yc, radius, maxtan, coretan, decaytan, maxrad, corerad,
     core = r <= radius
     vt = maxtan * np.where(core, q ** coretan, q ** decaytan)
     vr = maxrad * np.where(core, q ** corerad, q ** decayrad)
-    sp, cp = dx / r, dy / r                                  # sin / cos of the bearing from the centre
+    sp, cp = dx / r, dy / r                                  # sin / cos of the bearing from the center
     vx = -vt * cp + vr * sp
     vy = vt * sp + vr * cp
     return (vx * S["sinaz"] + vy * S["cosaz"]) * S["cosel"]
 
 
 def _residual(S, obs, k, theta, sigma):
-    """Standardised residual of observation k at theta = (maxrad/maxtan, corerad, decayrad) with the uniform
+    """Standardized residual of observation k at theta = (maxrad/maxtan, corerad, decayrad) with the uniform
     background wind projected out (linear least squares)."""
     m = model_doppler(S, obs["x"][k], obs["y"][k], obs["radius"][k], obs["maxtan"][k], obs["coretan"][k],
                       obs["decaytan"][k], theta[0] * obs["maxtan"][k], theta[1], theta[2])
@@ -96,12 +94,11 @@ def _residual(S, obs, k, theta, sigma):
     return (r - B @ coef) / sigma
 
 
-# ----------------------------------------------------------------------------------------------------- the fit
 def fit_radial(obs, samples, prior, sigma=2.0, strength=1.0, steps=(0.15, 0.25, 0.25), widths=(0.5, 0.4, 0.4),
                iters=30, reject=True):
     """Fit (maxrad, corerad, decayrad) of every observation.
 
-    obs: dict of arrays x, y, radius, maxtan, coretan, decaytan (metres, m/s) for K observations in time order;
+    obs: dict of arrays x, y, radius, maxtan, coretan, decaytan (meters, m/s) for K observations in time order;
     samples: list of K gate dicts from gather_samples (None = no data: that observation follows the
     smoothness / prior terms only); prior: (maxrad / maxtan, corerad, decayrad) the fit starts from and is
     pulled towards; sigma: velocity error (m/s); strength: weight of the scan to scan smoothness (0 = each scan
@@ -141,7 +138,7 @@ def fit_radial(obs, samples, prior, sigma=2.0, strength=1.0, steps=(0.15, 0.25, 
         dr = data(th) if dr is None else dr
         return float(sum((d @ d) for d in dr) + (lambda g: g @ g)(regs(th)))
 
-    # regulariser as a sparse-ish matrix D (dense is fine): rows act on the flat theta (K*3)
+    # regularizer as a sparse-ish matrix D (dense is fine): rows act on the flat theta (K*3)
     n = 3 * K
     rows = [np.eye(n) / np.tile(wd, K)[:, None]]
     if K > 1 and sw > 0:
@@ -203,7 +200,6 @@ def _rms(drs):
     return float(math.sqrt(sum(d @ d for d in drs) / n)) if n else float("nan")      # in units of sigma
 
 
-# ------------------------------------------------------------------------- applying it to a parameter file's text
 def fit_params_text(text, dets, get_sweep, radar_lat, radar_lon, sigma=2.0, strength=1.0, rho_min=1200.0):
     """Fit the radial columns of a tormodel parameter file written by tormodel.params_from_track.
 

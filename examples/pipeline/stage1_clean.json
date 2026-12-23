@@ -1,0 +1,11 @@
+{
+  "gurt_recipe": 1,
+  "input": {"glob": "*", "recursive": false},
+  "steps": [
+    {"op": "copy", "field": "VEL", "out": "VG"},
+    {"op": "gatefilter", "field": "VG", "by": "DBMHC", "condition": "<", "value": -109.52},
+    {"op": "despeckle", "field": "VG", "radius": 2, "min_good": 10, "max_pass": 0},
+    {"op": "deglitch", "field": "VG", "radius": 2, "thresh": 15.0, "gapfill": true}
+  ],
+  "output": {"format": "cfradial"}
+}

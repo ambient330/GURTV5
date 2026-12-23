@@ -3,14 +3,12 @@ from numpy.polynomial import polynomial as P
 from numba import njit, prange
 import math
 
-# ================================================================
 # Numba-compiled helpers
-# ================================================================
 
 @njit(cache=True)
 def _get_polynomial_order_numba(cnr_db_flat, scan_rate, nyquist_velocity, num_samples):
     """
-    Vectorised polynomial-order selection compiled with Numba.
+    Vectorized polynomial-order selection compiled with Numba.
     Mirrors the original empirical formula from Appendix A of Hubbert et al. (2025).
     """
     n = cnr_db_flat.shape[0]
@@ -97,7 +95,7 @@ def _gaussian_interpolation_numba(spectrum_batch, poly_orders, E_points, velocit
         if gap_end_idx > num_samples:
             gap_end_idx = num_samples
 
-        # Velocity estimate from centre-of-mass of full spectrum
+        # Velocity estimate from center-of-mass of full spectrum
         total_power = 0.0
         for j in range(num_samples):
             total_power += spectrum_batch[idx, j]
@@ -215,9 +213,7 @@ def _gaussian_interpolation_numba(spectrum_batch, poly_orders, E_points, velocit
     return out
 
 
-# ================================================================
 # GroundClutterFilter class
-# ================================================================
 
 class GroundClutterFilter:
     """
@@ -238,9 +234,7 @@ class GroundClutterFilter:
         self.num_samples      = num_samples
         self.nyquist_velocity = wavelength / (4.0 * prt)
 
-    # ------------------------------------------------------------------
     # Private helpers
-    # ------------------------------------------------------------------
 
     def _estimate_clutter_power_from_polyfit(self, i_series, q_series, order=2):
         t          = np.arange(self.num_samples)
@@ -292,9 +286,7 @@ class GroundClutterFilter:
         return _gaussian_interpolation_numba(sb, po, int(E_points),
                                              float(velocity_threshold_interp))
 
-    # ------------------------------------------------------------------
     # Public API
-    # ------------------------------------------------------------------
 
     def filter_iq_data(self, i_data, q_data, cnr_db_map=None,
                        apply_interpolation=True,
