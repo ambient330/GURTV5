@@ -1,16 +1,9 @@
 # GURT 5.2.0 Release Notes
 
-Changes since the previous release, **GURT v4 initial release** (git commit `fca8d55`, 2026-11-07). The comparison below was made by diffing that release's source tree against the current Full build.
-
-**Size of the change:** Python code (excluding tests) grew from about 26,400 to 53,800 lines; C/H code from about 1,400 to 4,200 lines; test files from 7 to 72; the GUI module from 6,600 to 9,300 lines. About 164 files are new and about 60 existing files changed. The only file removed is the old prebuilt `gurt.dll`, which `gurtii.dll` replaces.
-
-This is the largest update so far: a rebuilt I/Q engine with phase coding and new velocity dealiasing, a new native library generation (libgurt v2), new recipe steps for QC and correction, GPU raster rendering, and an interactive RHI viewer.
-
-The Full and Lite builds share all of the changes below except where marked **Full only**.
 
 ---
 
-## What v4 shipped with (baseline)
+## What v4 shipped with 
 
 The v4 release had: the Tk/vispy editor, recipe ops `copy`, `deglitch`, `despeckle`, `drop`, `gapfill`, `gatefilter`, `smooth_velmag`, `unfold`; CLI commands `run`, `validate`, `ops`, `init`, `tormodel`; the tornado wind model; axisymmetric and vortex detection, tracking and cross-section tools; an I/Q engine reachable only from the GUI dialog; readers for CfRadial, DORADE, NEXRAD Level 2, ODIM HDF5, UKMO, GRIB2 and nclock; Carbone42 palettes; and a first libgurt (`gurt.dll`) with `axisym`, `deglitch`, `despeckle`, `gapfill`, `tormodel` and `unfold` only.
 
@@ -54,7 +47,8 @@ The I/Q engine now has its own short name, **psiqii** (**p**hase coding, **s**pe
 - New recipe op `unwrap` (see `examples/unwrap.json`). It can write to a separate output field such as `VG`.
 - Works on non-staggered data as well as staggered-PRT data.
 - Falls back to numpy when the native library is old or missing.
-
+<img width="1602" height="1037" alt="image" src="https://github.com/user-attachments/assets/46a5af8e-af4f-4e88-9e87-036e77915b2f" />
+(Processed and unwrapped TDWR timeseries data)
 ## Recipe steps
 
 v4 had 9 recipe ops; there are now 30. Ops marked **new** were not in v4, and each has an example in `examples/`. Also new: `fill_nan`, `clutter_mask`, `header_value`, `region_edit`, `remove_surface`, `remove_ring`, `remove_platform_motion`, `remove_aircraft_motion`, `remove_storm_motion`, `unfold_regions`, `oban`, and `vortex_adjust` (Full only). `gurt_cli.py pipeline` runs a multi-stage recipe pipeline (`examples/pipeline/`).
@@ -115,13 +109,12 @@ v4 had 9 recipe ops; there are now 30. Ops marked **new** were not in v4, and ea
 
 - Dual-Doppler analysis and objective analysis (OBAN) with plots and CLI (`oban_cli.py`). These are original implementations written from published algorithms.
 - VAD tools and plots, platform-motion correction, and tornado model updates.
-- **Full only:** Wurman et al. (2021) aspect-ratio correction and Vgmax, fitted RMW per scan, RMW/Vp/Vgmax time series, ASCE 7 tornado wind-load tools (dialog and Chapter 27 module), and the OPAWS backend (see Licensing).
 
 ## Licensing and notices
 
 - **OPAWS is no longer bundled.** The OPAWS and OBAN packages have no license text from any institution, so the source tree was removed from GURT.
   - The `edit/opaws_backend.py` bridge remains. It runs an OPAWS build you supply through `--opaws-dir` or `OPAWS_DIR`.
-  - `tools/build_opaws.sh OPAWS_SOURCE_DIR [OUTDIR]` builds it from your own copy (Full only).
+  - `tools/build_opaws.sh OPAWS_SOURCE_DIR [OUTDIR]` builds it from your own copy.
   - `THIRD_PARTY_NOTICES.md` states that nothing was copied from OPAWS.
 - `THIRD_PARTY_NOTICES.md` now lists the published methods behind the new features (spectral dealiasing, unwrapping, phase coding, and others).
 - New files carry SPDX headers. GURT remains GPL-2.0-only.
@@ -131,13 +124,11 @@ v4 had 9 recipe ops; there are now 30. Ops marked **new** were not in v4, and ea
 ## Upgrade notes and known issues
 
 1. **Rebuild the Windows DLL.** The shipped `libgurt/prebuilt/windows-x64/gurtii.dll` is stale (December 14) and lacks UVM and unwrap, so those fall back to numpy. Rebuild it with `libgurt/build_windows_dll.sh` in WSL (`pip install ziglang`; run `sed -i 's/\r$//'` on the script first). Then check that `gurt_native.has_uvm()` and `gurt_native.has_unwrap()` both return `True`.
-2. **Phase coding is validated only on synthetic data** (SZ(8/64): first trip within 2 m/s on about 97–99% of gates; second trip within 3 m/s on about 93–97%). No real coded data has been tested. The TDWR files tried so far are not phase coded.
+2. **I DON'T HAVE ANY PHASE CODED DATA SO I CAN'T REALLY VERIFY THE PHASE CODING BUT I KNOW THAT IT SHOULD WORK!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!**
 3. Not yet implemented: ground-clutter filtering ahead of the notch, three or more trips, IWRF `tx_phase_deg` reading, and SZ(12/64).
 4. The interactive RHI viewer has been tested only on synthetic data and under a virtual display.
 5. The folder and zip names still say `GURTv4`.
 6. Citations in `THIRD_PARTY_NOTICES.md` (Cho 2005, ATC-363, Ghiglia & Pritt, Herraez) were written from memory. Check the page numbers before publishing.
-7. **Full vs Lite:** Lite omits the Full-only items above and sets `GURT_LITE=1` behavior (vortex detection and axisymmetric tools disabled). If you want a release with no licensing questions, publish Lite.
-
 ---
 
 *This comparison is against the v4 zip you supplied (`GURTV5/` folder, commit `fca8d55`, 2026-11-07). It is a file-level diff, so small behavior changes inside files that existed in v4 are summarized rather than listed.*
