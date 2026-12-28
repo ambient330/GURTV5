@@ -453,14 +453,6 @@ python gurt_cli.py obanplot out/VEL_OBAN.npz --kind gif --fps 5 --vlim -60,60 -o
 python gurt_cli.py oban @scans.txt --field VEL --track vortex_detections.csv --validate --plots -o out
 ```
 
-The figures use the look of GURT's other plots: Times bold, boxed black axes with outward ticks, black horizontal rules,
-the legend centered above the axes, red `^` for the couplet, and a bold colorbar label, with GURT's own colors and range
-for the field (`Carbone42` for velocity). `series` shows the strongest outbound and inbound analyzed Vr and the couplet
-(max − min) against time; `panels` shows up to 12 times with one colorbar; `map` shows one time, with the track drawn
-over it when `--track` is given. The statistics CSV has, per time, the peak outbound and inbound, the peak |Vr|, the
-couplet, (max − min)/2, where the extremes are (km east / north of the radar) and the valid area. In the GUI, Edit >
-"Plot objective analysis output…" opens a stack and shows the same plots with a color-range box and Save buttons.
-
 ## DORADE export
 
 **Edit ▸ Export DORADE sweepfiles…** (and `"output": {"format": "dorade"}` in recipes) writes one big-endian
@@ -605,8 +597,6 @@ Not included: the removal of backscatter-phase bumps from large drops, hail or t
 | `lsf_window_km` | none | one fixed window in km (overrides the others) |
 | `min_dbz`, `max_range_km` | none | no KDP where ZH (needs `dbz`) is below `min_dbz`, or beyond `max_range_km` |
 | `kdp_min`, `kdp_max` | -10, 40 | values outside are dropped (null = no limit) |
-
-On a 15 m gate RaXPol sweep the 25 and 9 gate WSR-88D windows would be only 0.4 and 0.1 km and give a speckled field; that is why the `lsf` windows are in km by default. Spline with `kdp_smooth_rays` 3 to 5 is a good way to remove the faint range streaks without losing the cores. The spline uses the phase's coherence for rain-cell masking whichever method you pick; `lsf` unwraps with numpy's `unwrap`, which can fail across a very noisy gap, so keep the rain-cell mask on.
 
 Not included: the linear-programming estimate of Giangrande et al. (2013) and Mishler et al. (2024), which separates the backscatter phase delta from the propagation phase; it needs ZH, ZDR and RHOHV constraints and is a separate, heavier method.
 
